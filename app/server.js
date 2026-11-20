@@ -13,12 +13,22 @@ const StudiardServer = (() => {
   let state = null;    // Mac版 study.sqlite3 の中身と同じ形
   let legacy = [];     // 学習実績.xlsx の「学習履歴」
   let schedule = [];   // 学習計画.xlsx の予定
-  let sync = { state: 'pending', message: '読み込み中', at: null };
 
   const clone = (x) => JSON.parse(JSON.stringify(x));
   const nowIso = () => new Date().toISOString();
 
   // ---------- データの読み込み ----------
+  // ドライブのファイルは、中身の指紋（md5）が前回と同じなら、端末に保存しておいたものを使う（ダウンロードを省く）
+  const fileMd5 = {}; // 読み込んだときの指紋
+  const kv = {
+    get: async (k) => { try { return await StudiardKV.get(k); } catch { return undefined; } },
+    set: async (k, v) => { try { await StudiardKV.set(k, v); } catch {} },
+  };
+  async function rememberFile(name, md5, data) {
+    const bytes = typeof data === 'string' ? new TextEncoder().encode(data).buffer : data instanceof Blob ? await data.arrayBuffer() : data;
+    fileMd5[name] = md5;
+    await kv.set('file:' + name, { id: source.setup.files[name], md5, data: bytes.slice(0) });
+  }
   async function readFile(name, as) {
     if (source.kind === 'local') {
       const res = await fetch(`${source.base}/${encodeURIComponent(name)}`, { cache: 'no-store' });
@@ -27,7 +37,15 @@ const StudiardServer = (() => {
     }
     const id = source.setup.files[name];
     if (!id) throw new Error(`ドライブに ${name} がありません。初期設定をやり直してください。`);
-    return as === 'buffer' ? (await SakuraDrive.readBlob(id)).arrayBuffer() : SakuraDrive.readText(id);
+    const [m, cached] = await Promise.all([SakuraDrive.meta(id), kv.get('file:' + name)]);
+    let data;
+    if (cached && cached.id === id && cached.md5 && cached.md5 === m.md5Checksum) data = cached.data;
+    else {
+      data = await (await SakuraDrive.readBlob(id)).arrayBuffer();
+      await kv.set('file:' + name, { id, md5: m.md5Checksum, data: data.slice(0) });
+    }
+    fileMd5[name] = m.md5Checksum;
+    return as === 'buffer' ? data.slice(0) : new TextDecoder().decode(data);
   }
 
   // ドライブ上の state.json の中身の指紋（md5）。別の端末で中身が書き換えられたかの確認に使う。
@@ -35,8 +53,8 @@ const StudiardServer = (() => {
   let stateMd5 = null;
 
   async function readState() {
-    if (source.kind === 'drive') stateMd5 = (await SakuraDrive.meta(source.setup.files['state.json'])).md5Checksum;
     const st = JSON.parse(await readFile('state.json'));
+    if (source.kind === 'drive') stateMd5 = fileMd5['state.json'];
     return st.format === 'studiard-state' ? st.state : st;
   }
 
@@ -58,8 +76,8 @@ const StudiardServer = (() => {
   }
 
   async function loadExcel() {
-    const [rb, pb, md5] = await Promise.all([readFile('学習実績.xlsx', 'buffer'), readFile('学習計画.xlsx', 'buffer'), md5Of('学習実績.xlsx')]);
-    resultsMd5 = md5;
+    const [rb, pb] = await Promise.all([readFile('学習実績.xlsx', 'buffer'), readFile('学習計画.xlsx', 'buffer')]);
+    resultsMd5 = fileMd5['学習実績.xlsx'] ?? null;
     useResults(rb);
     planBuf = pb;
     refreshPlan(readBook(pb));
@@ -67,17 +85,27 @@ const StudiardServer = (() => {
 
   async function load(src) {
     source = src;
-    const [qText, st] = await Promise.all([readFile('questions.json'), readState()]);
+    const [qText, st, rb, pb] = await Promise.all([readFile('questions.json'), readState(), readFile('学習実績.xlsx', 'buffer'), readFile('学習計画.xlsx', 'buffer')]);
     original = JSON.parse(qText);
     state = st;
     questions = Object.fromEntries(original.map((q) => [q.id, q]));
     for (const q of original) q.targetSeconds = targetSeconds(q, state.practiceTiming);
-    await loadExcel();
-    sync = source.kind === 'local'
-      ? { state: 'synced', message: '開発用：保存はこの画面の中だけ（ファイルは変更しません）', at: nowIso() }
-      : { state: 'synced', message: 'Googleドライブから読み込み済み', at: nowIso() };
+    resultsMd5 = fileMd5['学習実績.xlsx'] ?? null;
+    useResults(rb);
+    planBuf = pb;
+    refreshPlan(readBook(pb));
+    lastSavedAt = nowIso();
+    // 前回、ドライブへ送りきれなかった記録がこの端末に残っていれば、合わせてから送る
+    if (source.kind === 'drive') {
+      const local = await kv.get('localState');
+      if (local?.state && local.pending > 0 && local.setupId === source.setupId) {
+        state = mergeStates(state, local.state);
+        buildPlan();
+        markDirty(local.pending);
+      }
+      scheduleExcel(800);
+    }
     setTimeout(prefetchPlanned, 1500);
-    if (source.kind === 'drive') scheduleExcel(500);
   }
 
   // ---------- Excel の読み取り ----------
@@ -203,7 +231,7 @@ const StudiardServer = (() => {
     }
     const C = window.STUDIARD_CURRICULUM || { lessons: {}, fermi: [] };
     return {
-      state: s, sync, legacyCount: legacy.length, externalAttempts: legacy,
+      state: s, sync: computeSync(), legacyCount: legacy.length, externalAttempts: legacy,
       workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: original.length,
       categories: [...new Set(original.map((q) => q.category))].sort(),
       questions: original.map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
@@ -276,27 +304,104 @@ const StudiardServer = (() => {
   let chain = Promise.resolve();
   function withLock(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; }
 
-  async function persist() {
+  // ---- 自動保存：変更はまずこの端末に保存し、すぐ画面を進める。ドライブへは裏で送る ----
+  let pendingChanges = 0;   // まだドライブに送れていない変更の数
+  let flushing = false, flushTimer = null, retryMs = 2000;
+  let saveError = '', lastSavedAt = null;
+  let excelState = 'idle', excelMessage = '';
+  const listeners = new Set();
+
+  // 画面上の帯に出す状態（「保存済み」「保存中」「未保存」と、Excelへの反映）
+  function computeSync() {
+    if (source?.kind === 'local') return { state: excelState === 'error' ? 'error' : 'synced', message: excelState === 'error' ? excelMessage : '開発用：保存はこの画面の中だけ（ファイルは変更しません）', at: lastSavedAt };
+    if (pendingChanges > 0) {
+      return saveError
+        ? { state: 'error', message: `未保存 ${pendingChanges}件（自動で再試行中：${saveError}）`, at: lastSavedAt }
+        : { state: 'pending', message: '保存中…', at: lastSavedAt };
+    }
+    if (excelState === 'error') return { state: 'error', message: '✓ 保存済み（Excel：' + excelMessage + '）', at: lastSavedAt };
+    if (excelState === 'running') return { state: 'pending', message: '✓ 保存済み・Excelへ反映中…', at: lastSavedAt };
+    return { state: 'synced', message: '✓ 保存済み', at: lastSavedAt };
+  }
+  function notify() {
+    const info = computeSync();
+    try { data.sync = info; syncStatus(); } catch {}
+    for (const fn of listeners) { try { fn(info, pendingChanges); } catch {} }
+  }
+
+  function markDirty(n = 1) {
     if (source.kind === 'local') return;
+    pendingChanges += n;
+    kv.set('localState', { setupId: source.setupId, pending: pendingChanges, state: clone(state), at: Date.now() });
+    clearTimeout(flushTimer);
+    flushTimer = setTimeout(flush, 300);
+    notify();
+  }
+
+  // 別の端末で同時に更新されていたときは、両方の記録を合わせる（記録は消さない）
+  function mergeStates(base, mine) {
+    const out = clone(mine);
+    const union = (a = [], b = []) => {
+      const ids = new Map(a.map((x) => [x.id, x]));
+      const merged = a.map((x) => { const y = b.find((z) => z.id === x.id); return y ? (y.excelRow ? y : x.excelRow ? x : y) : x; });
+      for (const y of b) if (!ids.has(y.id)) merged.push(y);
+      return merged;
+    };
+    out.attempts = union(base.attempts, mine.attempts);
+    out.sessions = union(base.sessions, mine.sessions);
+    out.changes = union(base.changes, mine.changes);
+    out.bookmarks = { ...(base.bookmarks || {}), ...(mine.bookmarks || {}) };
+    out.practiceTiming = {
+      chapters: { ...(base.practiceTiming?.chapters || {}), ...(mine.practiceTiming?.chapters || {}) },
+      questions: { ...(base.practiceTiming?.questions || {}), ...(mine.practiceTiming?.questions || {}) },
+    };
+    out.revision = Math.max(base.revision || 0, mine.revision || 0) + 1;
+    return out;
+  }
+
+  async function flush() {
+    if (source.kind === 'local' || flushing || pendingChanges === 0) return;
+    flushing = true;
+    const sending = pendingChanges;
     const id = source.setup.files['state.json'];
-    sync = { state: 'pending', message: 'Googleドライブに保存中…', at: sync.at };
     try {
       const m = await SakuraDrive.meta(id);
       if (m.md5Checksum !== stateMd5) {
         const fresh = await readState();
-        throw Object.assign(new Conflict('別の端末で記録が更新されていたため、最新の内容を読み込みました。もう一度操作してください。'), { fresh });
+        state = mergeStates(fresh, state);
+        buildPlan();
       }
       const body = JSON.stringify({ format: 'studiard-state', version: 1, savedAt: now(), source: 'browser', state });
       const res = await SakuraDrive.upload({ fileId: id, data: body, mimeType: 'application/json' });
       stateMd5 = res.md5Checksum || (await SakuraDrive.meta(id)).md5Checksum;
-      sync = { state: 'synced', message: 'Googleドライブに保存済み（Excelへの反映は準備中）', at: nowIso() };
+      rememberFile('state.json', stateMd5, body);
+      pendingChanges = Math.max(0, pendingChanges - sending);
+      saveError = '';
+      retryMs = 2000;
+      lastSavedAt = nowIso();
+      if (pendingChanges === 0) kv.set('localState', { setupId: source.setupId, pending: 0, at: Date.now() });
     } catch (e) {
-      sync = { state: 'error', message: e instanceof Conflict ? '別の端末の更新を読み込みました' : '保存できませんでした：' + e.message, at: sync.at };
-      throw e;
+      saveError = e.status === 401 ? 'ログインし直してください' : /ネット/.test(e.message) ? 'ネットに接続できません' : '保存できませんでした';
+      clearTimeout(flushTimer);
+      flushTimer = setTimeout(flush, retryMs);
+      retryMs = Math.min(retryMs * 2, 60000);
+    } finally {
+      flushing = false;
+      if (pendingChanges > 0 && !saveError) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, 300); }
+      notify();
     }
   }
+  // 「今すぐ保存」：送りきるまで待つ
+  async function saveNow() {
+    retryMs = 2000; saveError = '';
+    for (let i = 0; i < 20 && pendingChanges > 0; i++) {
+      if (!flushing) await flush(); else await new Promise((r) => setTimeout(r, 300));
+      if (saveError) break;
+    }
+    return pendingChanges;
+  }
 
-  // server.py の mutate()：画面の版を確かめ、変更して、保存する。失敗したら元に戻す。
+  // server.py の mutate()：画面の版を確かめて変更する。失敗したら元に戻す。保存は裏で行う。
   function mutate(body, fn) {
     return withLock(async () => {
       if (body.revision !== state.revision) throw new Conflict('別の操作で更新されました。画面を更新してもう一度お試しください。');
@@ -304,12 +409,11 @@ const StudiardServer = (() => {
       try {
         await fn();
         state.revision += 1;
-        await persist();
       } catch (e) {
-        state = e.fresh || previous;
-        if (e.fresh) buildPlan();
+        state = previous;
         throw e;
       }
+      markDirty();
       scheduleExcel();
       return publicState();
     });
@@ -328,9 +432,10 @@ const StudiardServer = (() => {
   let excelTimer = null;
   let lastExcel = null; // 開発用モードの確認用（書き込んだはずの中身）
 
+  let excelRunning = false, excelAgain = false;
   function scheduleExcel(ms = 2000) {
     clearTimeout(excelTimer);
-    excelTimer = setTimeout(() => withLock(syncExcel).catch((e) => console.warn('Excelへの反映に失敗', e)), ms);
+    excelTimer = setTimeout(() => syncExcel().catch((e) => console.warn('Excelへの反映に失敗', e)), ms);
   }
 
   // ドライブの「バックアップ」フォルダ（1日1回、書き換える前の Excel を残す）
@@ -342,18 +447,18 @@ const StudiardServer = (() => {
   }
   const stamp = (withTime) => { const t = now(); return t.slice(0, 10).replaceAll('-', '') + (withTime ? '-' + t.slice(11, 19).replaceAll(':', '') : ''); };
 
+  // Excel への書き込みは時間がかかるので、問題を解く操作は止めずに裏で行う
   async function syncExcel() {
-    const pendingRows = visibleAttempts();
-    if (!pendingRows.length && !summaryNeedsUpdate) {
-      if (sync.state !== 'error') sync = { state: 'synced', message: source.kind === 'local' ? sync.message : 'Googleドライブ・学習実績Excelに保存済み', at: sync.at };
-      return;
-    }
+    if (excelRunning) { excelAgain = true; return; }
+    const pendingRows = visibleAttempts().map((a) => ({ ...a }));
+    if (!pendingRows.length && !summaryNeedsUpdate) { if (excelState !== 'error') { excelState = 'idle'; notify(); } return; }
+    excelRunning = true;
+    excelState = 'running'; notify();
     try {
       if (source.kind === 'drive' && (await md5Of('学習実績.xlsx')) !== resultsMd5) {
         throw new Bad('Excelが更新されています。「Excelを再読込」で取り込んでください。');
       }
       if (lastRow + pendingRows.length > 3005) throw new Bad('学習履歴が3,000件に達しました。Excelの履歴行を拡張してください。');
-      sync = { state: 'pending', message: '学習実績Excelへ反映中…', at: sync.at };
       const attempts = clone(legacy);
       const payload = { '学習履歴': {}, '史上最強SPI3': {}, '全体の学習実績': {} };
       const cols = (start) => (j) => String.fromCharCode(start + j);
@@ -379,13 +484,19 @@ const StudiardServer = (() => {
         if ((await md5Of('学習実績.xlsx')) !== resultsMd5) throw new Bad('保存中にExcelが変更されました。再読込してください。');
         const res = await SakuraDrive.upload({ fileId: source.setup.files['学習実績.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
         resultsMd5 = res.md5Checksum || (await md5Of('学習実績.xlsx'));
+        rememberFile('学習実績.xlsx', resultsMd5, next);
       } else lastExcel = next;
-      pendingRows.forEach((a, k) => { a.excelRow = lastRow + 1 + k; });
+      const rowOf = new Map(pendingRows.map((a, k) => [a.id, lastRow + 1 + k]));
+      for (const a of state.attempts) if (rowOf.has(a.id) && !a.excelRow) a.excelRow = rowOf.get(a.id);
       useResults(next);
-      await persist();
-      sync = { state: 'synced', message: source.kind === 'local' ? '開発用：Excelへの反映を確認しました（ファイルは変更しません）' : '学習実績Excelに保存済み', at: nowIso() };
+      markDirty();
+      excelState = 'idle'; excelMessage = '';
     } catch (e) {
-      sync = { state: 'error', message: e.message, at: sync.at };
+      excelState = 'error'; excelMessage = e.message;
+    } finally {
+      excelRunning = false;
+      notify();
+      if (excelAgain) { excelAgain = false; scheduleExcel(500); }
     }
   }
 
@@ -507,7 +618,8 @@ const StudiardServer = (() => {
     if (source.kind === 'drive') {
       const folder = await SakuraDrive.folder('バックアップ', source.setup.folders.root);
       await SakuraDrive.copy(source.setup.files['学習計画.xlsx'], `学習計画_計画変更前_${stamp(true)}.xlsx`, folder.id);
-      await SakuraDrive.upload({ fileId: source.setup.files['学習計画.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
+      const up = await SakuraDrive.upload({ fileId: source.setup.files['学習計画.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
+      if (up.md5Checksum) rememberFile('学習計画.xlsx', up.md5Checksum, next);
     } else lastExcel = next;
     planBuf = next;
     refreshPlan(readBook(next));
@@ -520,7 +632,7 @@ const StudiardServer = (() => {
   async function handle(method, path, b) {
     if (method === 'GET') {
       if (path === 'state') return [200, publicState()];
-      if (path === 'sync-status') return [200, sync];
+      if (path === 'sync-status') return [200, computeSync()];
       if (path === 'backup') return [200, { version: 1, state }];
       const m = path.match(/^(question|view)\/(.+)$/);
       if (m) {
@@ -677,8 +789,7 @@ const StudiardServer = (() => {
         for (const q of original) q.targetSeconds = targetSeconds(q, state.practiceTiming);
         await loadExcel();
         state.revision += 1;
-        await persist();
-        sync = { state: 'pending', message: 'Excelを再読込しました・記録を同期中', at: sync.at };
+        markDirty();
         scheduleExcel(300);
         return publicState();
       })];
@@ -689,7 +800,7 @@ const StudiardServer = (() => {
       return [200, await withLock(async () => {
         const result = await replan(clean(b.signature ?? '', 100));
         state.revision += 1;
-        await persist();
+        markDirty();
         return { ...publicState(), replan: result };
       })];
     }
@@ -824,5 +935,5 @@ const StudiardServer = (() => {
     };
   }
 
-  return { load, install, publicState, imageStatus, downloadAll, _test: { matches, fraction, norm, syncExcel: () => withLock(syncExcel), replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return sync; }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
+  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, saveNow, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
 })();

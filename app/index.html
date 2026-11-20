@@ -12,11 +12,13 @@
   #relogin[hidden] { display:none; }
   #relogin button { white-space:nowrap; }
   #photos-btn { margin-left:auto; padding:4px 10px; font-size:.82rem; white-space:nowrap; }
-  #photos-btn[hidden] { display:none; }
+  #photos-btn[hidden], #save-now[hidden] { display:none; }
+  #save-now { margin-left:auto; padding:4px 10px; font-size:.82rem; white-space:nowrap; }
+  #save-now:not([hidden]) + #photos-btn { margin-left:0; }
   .prototype { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
 </style>
 </head>
-<body><div class="layout"><aside><a class="brand" href="#calendar"><span>✳</span> Studiard</a><p class="eyebrow">YOUR LEARNING PLAN</p><nav aria-label="メイン"><button data-page="calendar" class="active">▦ カレンダー</button><button data-page="study">✎ 問題を練習</button><button data-page="tracker">◷ トラッカー</button><button data-page="materials">▤ 教材</button><button data-page="settings">⚙ 記録と連携</button></nav><div class="aside-bottom"><strong>少しずつ、理解を積み重ねる。</strong><p>10月23日 → 11月30日</p><span class="pill">新規20問／日 ＋ 復習</span></div></aside><main><div class="prototype"><strong>Studiard</strong><span id="sync-status">学習記録を読み込んでいます…</span><button type="button" class="secondary" id="photos-btn" hidden></button></div><header><div><p class="eyebrow">SPI · 玉手箱 · GAB · TG-WEB · フェルミ推定</p><h1 id="title">学ぶことを、一日ずつ。</h1><p id="subtitle">まずは基礎から。今日の一歩をカレンダーで確認しましょう。</p></div><span class="name">S</span></header><div id="view"></div><footer>学習計画を確認し、問題を練習。記録はGoogleドライブの「Studiard」フォルダに保存されます。</footer></main></div><div role="status" aria-live="polite" id="notice"></div>
+<body><div class="layout"><aside><a class="brand" href="#calendar"><span>✳</span> Studiard</a><p class="eyebrow">YOUR LEARNING PLAN</p><nav aria-label="メイン"><button data-page="calendar" class="active">▦ カレンダー</button><button data-page="study">✎ 問題を練習</button><button data-page="tracker">◷ トラッカー</button><button data-page="materials">▤ 教材</button><button data-page="settings">⚙ 記録と連携</button></nav><div class="aside-bottom"><strong>少しずつ、理解を積み重ねる。</strong><p>10月23日 → 11月30日</p><span class="pill">新規20問／日 ＋ 復習</span></div></aside><main><div class="prototype"><strong>Studiard</strong><span id="sync-status">学習記録を読み込んでいます…</span><button type="button" class="primary" id="save-now" hidden></button><button type="button" class="secondary" id="photos-btn" hidden></button></div><header><div><p class="eyebrow">SPI · 玉手箱 · GAB · TG-WEB · フェルミ推定</p><h1 id="title">学ぶことを、一日ずつ。</h1><p id="subtitle">まずは基礎から。今日の一歩をカレンダーで確認しましょう。</p></div><span class="name">S</span></header><div id="view"></div><footer>学習計画を確認し、問題を練習。記録はGoogleドライブの「Studiard」フォルダに保存されます。</footer></main></div><div role="status" aria-live="polite" id="notice"></div>
 
 <div id="gate"><div class="gate-card">
   <h1>Studiard</h1>
@@ -58,18 +60,34 @@
   }
 
   async function startDrive() {
-    gateStatus('ドライブの「' + cfg.driveFolderName + '」フォルダを探しています…');
-    const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
-    if (!root) throw new Error('ドライブに「' + cfg.driveFolderName + '」フォルダがありません。先に初期設定（setup.html）を行ってください。');
-    const setupFile = await SakuraDrive.find('setup.json', root.id);
-    if (!setupFile) throw new Error('初期設定が終わっていません。初期設定（setup.html）を行ってください。');
-    const setup = JSON.parse(await SakuraDrive.readText(setupFile.id));
+    gateStatus('ドライブの「' + cfg.driveFolderName + '」フォルダを確認しています…');
+    // 前回の目録（setup.json）がこの端末にあれば、中身が変わっていないかだけ確かめる（探す手間を省く）
+    let setup = null, setupId = null;
+    const saved = await StudiardKV.get('setupFile').catch(() => null);
+    if (saved?.id) {
+      try {
+        const m = await SakuraDrive.meta(saved.id);
+        setupId = saved.id;
+        setup = m.md5Checksum && m.md5Checksum === saved.md5 ? saved.setup : JSON.parse(await SakuraDrive.readText(saved.id));
+        await StudiardKV.set('setupFile', { id: setupId, md5: m.md5Checksum, setup });
+      } catch { setup = null; }
+    }
+    if (!setup) {
+      const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+      if (!root) throw new Error('ドライブに「' + cfg.driveFolderName + '」フォルダがありません。先に初期設定（setup.html）を行ってください。');
+      const setupFile = await SakuraDrive.find('setup.json', root.id);
+      if (!setupFile) throw new Error('初期設定が終わっていません。初期設定（setup.html）を行ってください。');
+      setupId = setupFile.id;
+      setup = JSON.parse(await SakuraDrive.readText(setupId));
+      await StudiardKV.set('setupFile', { id: setupId, md5: setupFile.md5Checksum, setup }).catch(() => {});
+    }
     await StudiardKV.set('source', { kind: 'drive' });
     await StudiardKV.set('setup', setup);
     await saveToken();
     gateStatus('問題と学習記録を読み込んでいます…');
-    await StudiardServer.load({ kind: 'drive', setup, setupId: setupFile.id });
+    await StudiardServer.load({ kind: 'drive', setup, setupId });
     showPhotoButton();
+    watchSaving();
   }
 
   // 「写真をすべて保存」ボタン（上の帯の右側）
@@ -93,6 +111,22 @@
       else if (r.done < r.total) { toast(`${r.total - r.done}枚は保存できませんでした。もう一度押すと続きから保存します。`); btn.disabled = false; }
       else toast('すべての写真をこの端末に保存しました。');
     };
+  }
+
+  // 保存の状態：未保存の記録があるときだけ「今すぐ保存」を出し、閉じる前に知らせる
+  function watchSaving() {
+    const btn = document.getElementById('save-now');
+    const show = (_, pending) => { btn.hidden = !pending; btn.textContent = `今すぐ保存（${pending}件）`; };
+    StudiardServer.onStatus(show);
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const left = await StudiardServer.saveNow();
+      btn.disabled = false;
+      toast(left ? 'まだ保存できていません。ネット接続を確認してください。' : 'Googleドライブに保存しました。');
+    };
+    window.addEventListener('beforeunload', (e) => { if (StudiardServer.unsaved > 0) { e.preventDefault(); e.returnValue = ''; } });
+    // 画面を切り替えたり閉じたりしたときも、すぐ送ってみる
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && StudiardServer.unsaved > 0) StudiardServer.saveNow(); });
   }
 
   async function startLocal() {
