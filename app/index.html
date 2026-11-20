@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Studiard</title><link rel="icon" href="../favicon.png"><link rel="apple-touch-icon" href="../apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="Studiard"><link rel="stylesheet" href="ui/style.css">
+<style>
+  #gate { position:fixed; inset:0; z-index:1000; display:grid; place-items:center; padding:16px; background:var(--bg, #f6f7f5); }
+  #gate[hidden] { display:none; }
+  #gate .gate-card { width:100%; max-width:420px; background:var(--card, #fff); border:1px solid rgba(0,0,0,.1); border-radius:14px; padding:24px; text-align:center; }
+  #gate h1 { font-size:1.6rem; margin:0 0 6px; }
+  #gate p { margin:0 0 14px; }
+  #gate .gate-status { font-size:.92rem; opacity:.75; min-height:1.4em; }
+  #gate .gate-error { color:#b3261e; }
+  #relogin { position:fixed; left:16px; right:16px; bottom:16px; z-index:999; max-width:520px; margin:0 auto; padding:12px 16px; border-radius:12px; background:#1f2a24; color:#fff; display:flex; gap:12px; align-items:center; justify-content:space-between; }
+  #relogin[hidden] { display:none; }
+  #relogin button { white-space:nowrap; }
+  #photos-btn { margin-left:auto; padding:4px 10px; font-size:.82rem; white-space:nowrap; }
+  #photos-btn[hidden] { display:none; }
+  .prototype { display:flex; flex-wrap:wrap; gap:6px 12px; align-items:center; }
+</style>
+</head>
+<body><div class="layout"><aside><a class="brand" href="#calendar"><span>✳</span> Studiard</a><p class="eyebrow">YOUR LEARNING PLAN</p><nav aria-label="メイン"><button data-page="calendar" class="active">▦ カレンダー</button><button data-page="study">✎ 問題を練習</button><button data-page="tracker">◷ トラッカー</button><button data-page="materials">▤ 教材</button><button data-page="settings">⚙ 記録と連携</button></nav><div class="aside-bottom"><strong>少しずつ、理解を積み重ねる。</strong><p>10月23日 → 11月30日</p><span class="pill">新規20問／日 ＋ 復習</span></div></aside><main><div class="prototype"><strong>Studiard</strong><span id="sync-status">学習記録を読み込んでいます…</span><button type="button" class="secondary" id="photos-btn" hidden></button></div><header><div><p class="eyebrow">SPI · 玉手箱 · GAB · TG-WEB · フェルミ推定</p><h1 id="title">学ぶことを、一日ずつ。</h1><p id="subtitle">まずは基礎から。今日の一歩をカレンダーで確認しましょう。</p></div><span class="name">S</span></header><div id="view"></div><footer>学習計画を確認し、問題を練習。記録はGoogleドライブの「Studiard」フォルダに保存されます。</footer></main></div><div role="status" aria-live="polite" id="notice"></div>
+
+<div id="gate"><div class="gate-card">
+  <h1>Studiard</h1>
+  <p>Googleドライブの「Studiard」フォルダから、問題と学習記録を読み込みます。</p>
+  <button class="primary" id="gate-login">Googleでログインして始める</button>
+  <p class="gate-status" id="gate-status"></p>
+</div></div>
+<div id="relogin" hidden><span>ログインの有効期限が切れました。画像や記録を読み込むには、ログインし直してください。</span><button class="primary" id="relogin-btn">ログインし直す</button></div>
+
+<script src="../config.js"></script>
+<script src="../drive.js"></script>
+<script src="kv.js"></script>
+<script src="curriculum.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<script src="excel.js"></script>
+<script src="server.js"></script>
+<script>StudiardServer.install();</script>
+<script src="ui/live.js"></script><script src="ui/book-ui.js"></script><script src="ui/progress.js"></script><script src="ui/progress-ui.js"></script><script src="ui/practice-clock.js"></script><script src="ui/timed-ui.js"></script><script src="ui/replan-ui.js"></script><script src="ui/study-flow-ui.js"></script><script src="ui/bookmark-ui.js"></script>
+<script>
+(() => {
+  const cfg = window.SAKURA_CONFIG || {};
+  const gateStatus = (text, error) => { const n = document.getElementById('gate-status'); n.textContent = text; n.className = 'gate-status' + (error ? ' gate-error' : ''); };
+  const params = new URLSearchParams(location.search);
+  const isLocalHost = ['localhost', '127.0.0.1'].includes(location.hostname);
+  const localMode = isLocalHost && params.get('source') === 'local';
+
+  async function readyWorker() {
+    if (!('serviceWorker' in navigator)) throw new Error('このブラウザは対応していません（サービスワーカーが使えません）。');
+    await navigator.serviceWorker.register('sw.js');
+    if (!navigator.serviceWorker.controller) {
+      await new Promise((resolve) => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
+    }
+  }
+
+  async function saveToken() {
+    const t = SakuraDrive.tokenInfo();
+    if (t) await StudiardKV.set('token', t);
+  }
+
+  async function startDrive() {
+    gateStatus('ドライブの「' + cfg.driveFolderName + '」フォルダを探しています…');
+    const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+    if (!root) throw new Error('ドライブに「' + cfg.driveFolderName + '」フォルダがありません。先に初期設定（setup.html）を行ってください。');
+    const setupFile = await SakuraDrive.find('setup.json', root.id);
+    if (!setupFile) throw new Error('初期設定が終わっていません。初期設定（setup.html）を行ってください。');
+    const setup = JSON.parse(await SakuraDrive.readText(setupFile.id));
+    await StudiardKV.set('source', { kind: 'drive' });
+    await StudiardKV.set('setup', setup);
+    await saveToken();
+    gateStatus('問題と学習記録を読み込んでいます…');
+    await StudiardServer.load({ kind: 'drive', setup, setupId: setupFile.id });
+    showPhotoButton();
+  }
+
+  // 「写真をすべて保存」ボタン（上の帯の右側）
+  async function showPhotoButton() {
+    const btn = document.getElementById('photos-btn');
+    const label = (done, total) => { btn.textContent = done >= total ? `📷 写真は保存済み（${total}枚）` : `📷 写真をすべて保存（${done}/${total}枚）`; };
+    try {
+      const { total, missing } = await StudiardServer.imageStatus();
+      if (!total) return;
+      label(total - missing.length, total);
+      btn.hidden = false;
+      btn.disabled = !missing.length;
+    } catch { return; }
+    btn.onclick = async () => {
+      const { missing } = await StudiardServer.imageStatus();
+      if (!missing.length) return;
+      if (!confirm(`まだこの端末に無い写真 ${missing.length}枚（最大 約160MB）を保存します。Wi-Fiでの実行をおすすめします。始めますか？`)) return;
+      btn.disabled = true;
+      const r = await StudiardServer.downloadAll(label);
+      if (r.stopped) { toast('ログインの有効期限が切れたため止まりました。ログインし直してから、もう一度押すと続きから保存します。'); btn.disabled = false; }
+      else if (r.done < r.total) { toast(`${r.total - r.done}枚は保存できませんでした。もう一度押すと続きから保存します。`); btn.disabled = false; }
+      else toast('すべての写真をこの端末に保存しました。');
+    };
+  }
+
+  async function startLocal() {
+    const base = location.origin + '/__dev__';
+    await StudiardKV.set('source', { kind: 'local', base });
+    gateStatus('開発用：このMacのファイルを読み込んでいます…');
+    await StudiardServer.load({ kind: 'local', base });
+  }
+
+  async function start() {
+    try {
+      await readyWorker();
+      if (localMode) await startLocal(); else await startDrive();
+      document.getElementById('gate').hidden = true;
+      boot();
+    } catch (e) {
+      gateStatus(e.message, true);
+      document.getElementById('gate-login').disabled = false;
+    }
+  }
+
+  // サービスワーカーから「ログインが切れた」と知らせが来たら、案内を出す
+  navigator.serviceWorker?.addEventListener('message', (e) => {
+    if (e.data?.type === 'token-expired' && !localMode) document.getElementById('relogin').hidden = false;
+  });
+  document.getElementById('relogin-btn').onclick = async () => {
+    try {
+      await SakuraDrive.signIn(true);
+      await saveToken();
+      document.getElementById('relogin').hidden = true;
+      document.querySelectorAll('img').forEach((im) => { if (!im.complete || !im.naturalWidth) { const s = im.src; im.src = ''; im.src = s; } });
+    } catch (e) { toast(e.message); }
+  };
+  setInterval(() => { if (!localMode && SakuraDrive.signedIn()) saveToken(); }, 60000);
+
+  if (localMode) { document.getElementById('gate-login').hidden = true; start(); return; }
+  SakuraDrive.init(cfg.googleClientId).then(
+    () => gateStatus(''),
+    (e) => { gateStatus(e.message, true); document.getElementById('gate-login').disabled = true; },
+  );
+  document.getElementById('gate-login').onclick = async () => {
+    document.getElementById('gate-login').disabled = true;
+    try { await SakuraDrive.signIn(true); } catch (e) { gateStatus(e.message, true); document.getElementById('gate-login').disabled = false; return; }
+    start();
+  };
+})();
+</script></body></html>

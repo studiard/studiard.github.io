@@ -1,0 +1,828 @@
+// ブラウザの中で動く「サーバー」。
+// Mac版の server.py / book_learning.py / timing.py と同じ答えを返す。
+// 画面（ui/*.js）は今までどおり fetch('/api/...') を呼ぶだけで、ここが受け取って答える。
+const StudiardServer = (() => {
+  const CORRECT_LABELS = ['解けた', '時間はかかったが解けた', '時間があれば解けた'];
+  const INCORRECT_LABELS = ['読み間違え', '計算間違え', '誤選択', '分からなかった'];
+  const LABELS = [...CORRECT_LABELS, ...INCORRECT_LABELS, '理解した', '解説を読めばわかった', 'わからなかった'];
+  const PLAN_SHEET = '史上最強SPI3';
+
+  let source = null;   // { kind: 'drive', setup } または { kind: 'local', base }
+  let questions = {};  // id → 問題
+  let original = [];   // questions.json の並び順
+  let state = null;    // Mac版 study.sqlite3 の中身と同じ形
+  let legacy = [];     // 学習実績.xlsx の「学習履歴」
+  let schedule = [];   // 学習計画.xlsx の予定
+  let sync = { state: 'pending', message: '読み込み中', at: null };
+
+  const clone = (x) => JSON.parse(JSON.stringify(x));
+  const nowIso = () => new Date().toISOString();
+
+  // ---------- データの読み込み ----------
+  async function readFile(name, as) {
+    if (source.kind === 'local') {
+      const res = await fetch(`${source.base}/${encodeURIComponent(name)}`, { cache: 'no-store' });
+      if (!res.ok) throw new Error(`${name} が見つかりません（開発用フォルダ）`);
+      return as === 'buffer' ? res.arrayBuffer() : res.text();
+    }
+    const id = source.setup.files[name];
+    if (!id) throw new Error(`ドライブに ${name} がありません。初期設定をやり直してください。`);
+    return as === 'buffer' ? (await SakuraDrive.readBlob(id)).arrayBuffer() : SakuraDrive.readText(id);
+  }
+
+  // ドライブ上の state.json の中身の指紋（md5）。別の端末で中身が書き換えられたかの確認に使う。
+  // （Drive の version は、中身が同じでもドライブ側の処理で増えることがあるため使わない）
+  let stateMd5 = null;
+
+  async function readState() {
+    if (source.kind === 'drive') stateMd5 = (await SakuraDrive.meta(source.setup.files['state.json'])).md5Checksum;
+    const st = JSON.parse(await readFile('state.json'));
+    return st.format === 'studiard-state' ? st.state : st;
+  }
+
+  // 読み込んだ Excel の中身と指紋（md5）。書き込む直前に、ドライブ上で変わっていないかを確かめる。
+  let resultsBuf = null, planBuf = null, resultsMd5 = null;
+  let lastRow = 5, summaryNeedsUpdate = false;
+
+  async function md5Of(name) {
+    return source.kind === 'drive' ? (await SakuraDrive.meta(source.setup.files[name])).md5Checksum : null;
+  }
+  const readBook = (buf) => XLSX.read(buf, { type: 'array', cellNF: true, cellDates: false });
+
+  function useResults(buf) {
+    resultsBuf = buf;
+    const wb = readBook(buf);
+    legacy = readHistory(wb);
+    const b5 = wb.Sheets['全体の学習実績']?.B5;
+    summaryNeedsUpdate = (b5 ? b5.v : null) !== '着手した割合';
+  }
+
+  async function loadExcel() {
+    const [rb, pb, md5] = await Promise.all([readFile('学習実績.xlsx', 'buffer'), readFile('学習計画.xlsx', 'buffer'), md5Of('学習実績.xlsx')]);
+    resultsMd5 = md5;
+    useResults(rb);
+    planBuf = pb;
+    refreshPlan(readBook(pb));
+  }
+
+  async function load(src) {
+    source = src;
+    const [qText, st] = await Promise.all([readFile('questions.json'), readState()]);
+    original = JSON.parse(qText);
+    state = st;
+    questions = Object.fromEntries(original.map((q) => [q.id, q]));
+    for (const q of original) q.targetSeconds = targetSeconds(q, state.practiceTiming);
+    await loadExcel();
+    sync = source.kind === 'local'
+      ? { state: 'synced', message: '開発用：保存はこの画面の中だけ（ファイルは変更しません）', at: nowIso() }
+      : { state: 'synced', message: 'Googleドライブから読み込み済み', at: nowIso() };
+    setTimeout(prefetchPlanned, 1500);
+    if (source.kind === 'drive') scheduleExcel(500);
+  }
+
+  // ---------- Excel の読み取り ----------
+  const cellAt = (ws, r, c) => ws[XLSX.utils.encode_cell({ r, c })];
+  const isDate = (cell) => !!cell && (cell.t === 'd' || (cell.t === 'n' && !!cell.z && XLSX.SSF.is_date(cell.z)));
+  // Excelの日付（シリアル値）→ '2026-11-18T15:48:00'（Mac版 openpyxl と同じくミリ秒で丸め、
+  // ミリ秒があるときは Python の isoformat と同じく '.123000' を付ける）
+  function serialToIso(v) {
+    const day = Math.floor(v);
+    const ms = pyRound((v - day) * 86400 * 1000);
+    const iso = new Date(Date.UTC(1899, 11, 30) + day * 86400000 + ms).toISOString();
+    return iso.slice(0, 19) + (iso.slice(20, 23) !== '000' ? '.' + iso.slice(20, 23) + '000' : '');
+  }
+  const val = (cell) => (cell ? cell.v : null);
+
+  function readHistory(wb) {
+    const ws = wb.Sheets['学習履歴'];
+    if (!ws) throw new Error('学習実績.xlsx に「学習履歴」シートがありません。');
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const out = [];
+    lastRow = 5;
+    for (let r = 5; r <= range.e.r; r++) {
+      const i = r + 1;
+      // book_learning.py と同じく、C〜G列のどこかに値がある最後の行を「最後の記録行」とする
+      for (let c = 2; c <= 6; c++) { const x = cellAt(ws, r, c); if (x && x.v !== undefined && x.v !== null && x.t !== 'z') { lastRow = i; break; } }
+      const qid = val(cellAt(ws, r, 2)), atCell = cellAt(ws, r, 3), u = val(cellAt(ws, r, 4));
+      if (!(qid in questions) || !isDate(atCell) || !LABELS.includes(u)) continue;
+      const at = serialToIso(atCell.v);
+      out.push({
+        id: `excel-row-${i}`, excelRow: i, questionId: qid, at, understanding: u,
+        note: val(cellAt(ws, r, 5)) || '', planId: val(cellAt(ws, r, 6)) || '',
+        category: questions[qid].category,
+        correct: CORRECT_LABELS.includes(u) ? true : INCORRECT_LABELS.includes(u) ? false : null,
+        seconds: 0, day: at.slice(0, 10),
+      });
+    }
+    return out;
+  }
+
+  function refreshPlan(wb) {
+    const ws = wb.Sheets[PLAN_SHEET];
+    if (!ws) throw new Error(`学習計画.xlsx に「${PLAN_SHEET}」シートがありません。`);
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    schedule = [];
+    for (let r = 5; r <= range.e.r; r++) {
+      const row = Array.from({ length: 8 }, (_, c) => cellAt(ws, r, c));
+      const qid = val(row[1]);
+      if (!(qid in questions) || !isDate(row[4])) continue;
+      const day = serialToIso(row[4].v).slice(0, 10);
+      const orig = isDate(row[7]) ? serialToIso(row[7].v).slice(0, 10) : '';
+      schedule.push({
+        id: val(row[0]), questionId: qid, category: val(row[2]), kind: val(row[3]), day,
+        target: val(row[5]), deadline: isDate(row[6]) ? serialToIso(row[6].v).slice(0, 10) : val(row[6]),
+        origDay: orig && orig !== day ? orig : '',
+      });
+    }
+    buildPlan();
+  }
+
+  // book_learning.py refresh_plan() の後半：予定から日ごとの計画を作る（記録した状態・メモは引き継ぐ）
+  function buildPlan() {
+    const old = Object.fromEntries(state.plan.map((p) => [p.day, p]));
+    const days = [...new Set(schedule.map((x) => x.day))].sort();
+    state.plan = days.map((day, i) => {
+      const records = schedule.filter((x) => x.day === day);
+      const o = state.bookPlanV2 ? old[day] || {} : {};
+      const fresh = records.filter((x) => x.kind === '初回').length;
+      return {
+        day, i, week: Math.floor(i / 7), title: `新規${fresh}問・復習${records.length - fresh}問`,
+        detail: '学習計画Excelに基づく予定', minutes: 0, actualMinutes: o.actualMinutes ?? 0,
+        status: o.status ?? '未着手', note: o.note ?? '', reviewCategory: '', reviewMinutes: 0,
+      };
+    });
+    state.bookPlanV2 = true;
+  }
+
+  // ---------- timing.py ----------
+  const FAST = new Set(['料金割引', '代金精算', '損益算', '仕事算', '分割払い']);
+  function targetSeconds(q, settings) {
+    settings ||= {};
+    for (const v of [settings.questions?.[q.id], settings.chapters?.[q.category]]) {
+      if (Number.isInteger(v) && v >= 1 && v <= 3600) return v;
+    }
+    return defaultSeconds(q);
+  }
+  function defaultSeconds(q) {
+    const c = q.category || '', text = q.timingText || '';
+    const has = (list, s) => list.some((x) => s.includes(x));
+    if (c.includes('性格')) return 5;
+    if (has(['語句の意味', '二語の関係', '複数の意味', '熟語の成り立ち'], c)) return 20;
+    if (c.includes('文の並べ替え')) return 45;
+    if (c.includes('空欄補充')) return 30;
+    if (has(['長文読解', '構造的把握力', '模擬テスト'], c)) return 90;
+    if (c.startsWith('推論') || c === '席決め・塗り分け') return 90;
+    if (c === '集合' && has(['3つ', '3種類', '３つ', '３種類'], text)) return 90;
+    if (c === '表の解釈' && q.complexTable) return 90;
+    if (FAST.has(c)) return 40;
+    return 60;
+  }
+
+  // ---------- book_learning.py の public() ----------
+  const solved = (a) => [...CORRECT_LABELS, '理解した'].includes(a.understanding);
+  function latest(attempts) {
+    const sorted = [...attempts].sort((a, b) => {
+      const x = a.at.slice(0, 19), y = b.at.slice(0, 19);
+      return x < y ? -1 : x > y ? 1 : (a.excelRow ?? 1e6) - (b.excelRow ?? 1e6);
+    });
+    const out = {};
+    for (const a of sorted) out[a.questionId] = a;
+    return out;
+  }
+  const visibleAttempts = () => state.attempts.filter((a) => a.questionId in questions && !a.excelRow);
+
+  function publicState() {
+    const s = clone(state);
+    s.attempts = visibleAttempts();
+    const last = latest([...legacy, ...s.attempts]);
+    for (const m of s.materials) {
+      if (m.id === 'book-spi3') Object.assign(m, {
+        questionCount: original.length, importStatus: '問題を登録済み',
+        understood: Object.values(last).filter(solved).length, total: original.length,
+      });
+    }
+    const C = window.STUDIARD_CURRICULUM || { lessons: {}, fermi: [] };
+    return {
+      state: s, sync, legacyCount: legacy.length, externalAttempts: legacy,
+      workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: original.length,
+      categories: [...new Set(original.map((q) => q.category))].sort(),
+      questions: original.map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
+      lessons: C.lessons, fermi: C.fermi,
+      schedule, planningWorkbook: 'Googleドライブ / Studiard / 学習計画.xlsx', bookMode: true,
+    };
+  }
+
+  // ---------- 小さな道具（server.py と同じ動き） ----------
+  class Bad extends Error {}       // Python の ValueError など → 400
+  class Conflict extends Error {}  // → 409（画面は最新の状態を読み直す）
+  const UNDERSTANDING = ['すぐにわかった', '時間をかければわかった', '説明を聞けばわかった', '説明があってもわからなかった'];
+  const MISTAKES = ['', '計算ミス', '時間が足りなかった', '全然わからなかった'];
+  const uuid = () => crypto.randomUUID();
+  // datetime.now(JST).isoformat(timespec='seconds') → '2026-11-20T01:30:00+09:00'
+  const now = () => new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 19) + '+09:00';
+  const todayJst = () => now().slice(0, 10);
+  const plen = (s) => [...s].length;
+  function clean(v, n = 2000) {
+    if (typeof v !== 'string' || plen(v) > n) throw new Bad('入力が長すぎるか、形式が正しくありません。');
+    return v.trim();
+  }
+  const key = (obj, k) => { if (obj == null || !(k in obj)) throw new Bad(`'${k}'`); return obj[k]; };
+  function pyInt(v) {
+    if (typeof v === 'boolean') return v ? 1 : 0;
+    if (typeof v === 'number') { if (!Number.isFinite(v)) throw new Bad('cannot convert float to integer'); return Math.trunc(v); }
+    if (typeof v === 'string' && /^\s*[-+]?\d+(_\d+)*\s*$/.test(v)) return parseInt(v.replace(/_/g, ''), 10);
+    throw new Bad(`invalid literal for int() with base 10: '${v}'`);
+  }
+  // Python の round()（ちょうど .5 のときは偶数へ）
+  const pyRound = (x) => { const r = Math.round(x); return Math.abs(x % 1) === 0.5 && r % 2 !== 0 ? r - 1 : r; };
+
+  // 採点：server.py の norm / matches（分数・小数・記号の並び順の違いを同じ答えとみなす）
+  const norm = (s) => String(s).normalize('NFKC').trim().toUpperCase().replaceAll(' ', '').replaceAll(',', '');
+  // Mac版の Python 3.10 の Fraction と同じ書き方だけを数として認める（1_000 のような区切りは認めない）
+  const FRACTION = /^\s*([-+]?)(?=\d|\.\d)(\d*)(?:(?:\/(\d+))?|(?:\.(\d*))?(?:E([-+]?\d+))?)\s*$/i;
+  function fraction(s) {
+    const m = FRACTION.exec(s);
+    if (!m) return null;
+    const digits = (x) => BigInt((x || '0').replace(/_/g, '') || '0');
+    let n = digits(m[2]), d = 1n;
+    if (m[3] !== undefined) { d = digits(m[3]); if (d === 0n) return null; }
+    else {
+      if (m[4] !== undefined) { const scale = 10n ** BigInt(m[4].replace(/_/g, '').length); n = n * scale + digits(m[4]); d *= scale; }
+      if (m[5] !== undefined) {
+        const e = Number(m[5].replace(/_/g, ''));
+        if (Math.abs(e) > 400) return null;
+        if (e >= 0) n *= 10n ** BigInt(e); else d *= 10n ** BigInt(-e);
+      }
+    }
+    return { n: m[1] === '-' ? -n : n, d };
+  }
+  function matches(a, b) {
+    const A = norm(a), B = norm(b);
+    if (A === B) return true;
+    if (/^[A-Z]+$/.test(B) && /^[A-Z]+$/.test(A)) return [...new Set(A)].sort().join('') === [...new Set(B)].sort().join('');
+    const x = fraction(A), y = fraction(B);
+    return !!x && !!y && x.n * y.d === y.n * x.d;
+  }
+
+  // timing.py
+  function elapsedMs(body) {
+    const value = 'elapsedMs' in body ? body.elapsedMs : Number(body.seconds ?? 0) * 1000;
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 86_400_000) throw new Bad('解答時間を確認してください。');
+    return pyRound(value);
+  }
+  const correctLabel = (elapsed, target) => (elapsed <= target * 1000 ? '解けた' : '時間はかかったが解けた');
+
+  // ---------- 保存（ドライブの state.json） ----------
+  let chain = Promise.resolve();
+  function withLock(fn) { const p = chain.then(fn); chain = p.catch(() => {}); return p; }
+
+  async function persist() {
+    if (source.kind === 'local') return;
+    const id = source.setup.files['state.json'];
+    sync = { state: 'pending', message: 'Googleドライブに保存中…', at: sync.at };
+    try {
+      const m = await SakuraDrive.meta(id);
+      if (m.md5Checksum !== stateMd5) {
+        const fresh = await readState();
+        throw Object.assign(new Conflict('別の端末で記録が更新されていたため、最新の内容を読み込みました。もう一度操作してください。'), { fresh });
+      }
+      const body = JSON.stringify({ format: 'studiard-state', version: 1, savedAt: now(), source: 'browser', state });
+      const res = await SakuraDrive.upload({ fileId: id, data: body, mimeType: 'application/json' });
+      stateMd5 = res.md5Checksum || (await SakuraDrive.meta(id)).md5Checksum;
+      sync = { state: 'synced', message: 'Googleドライブに保存済み（Excelへの反映は準備中）', at: nowIso() };
+    } catch (e) {
+      sync = { state: 'error', message: e instanceof Conflict ? '別の端末の更新を読み込みました' : '保存できませんでした：' + e.message, at: sync.at };
+      throw e;
+    }
+  }
+
+  // server.py の mutate()：画面の版を確かめ、変更して、保存する。失敗したら元に戻す。
+  function mutate(body, fn) {
+    return withLock(async () => {
+      if (body.revision !== state.revision) throw new Conflict('別の操作で更新されました。画面を更新してもう一度お試しください。');
+      const previous = clone(state);
+      try {
+        await fn();
+        state.revision += 1;
+        await persist();
+      } catch (e) {
+        state = e.fresh || previous;
+        if (e.fresh) buildPlan();
+        throw e;
+      }
+      scheduleExcel();
+      return publicState();
+    });
+  }
+
+  // ---------- Excel への書き込み（book_learning.py sync_excel） ----------
+  const SUMMARY_FORMULA = `COUNTIF('史上最強SPI3'!E6:E671,"着手")/COUNTA('史上最強SPI3'!A6:A671)`;
+  // '2026-11-20T01:30:00+09:00' → Excel のシリアル値（日本時間のまま）
+  // Python の (datetime - datetime(1899,12,30)).total_seconds() / 86400 と同じ計算
+  function serial(at) {
+    const m = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,6}))?/.exec(at);
+    const days = (Date.UTC(+m[1], +m[2] - 1, +m[3]) - Date.UTC(1899, 11, 30)) / 86400000;
+    const us = Number((m[7] || '').padEnd(6, '0'));
+    return ((days * 86400 + (+m[4]) * 3600 + (+m[5]) * 60 + (+m[6])) * 1e6 + us) / 1e6 / 86400;
+  }
+  let excelTimer = null;
+  let lastExcel = null; // 開発用モードの確認用（書き込んだはずの中身）
+
+  function scheduleExcel(ms = 2000) {
+    clearTimeout(excelTimer);
+    excelTimer = setTimeout(() => withLock(syncExcel).catch((e) => console.warn('Excelへの反映に失敗', e)), ms);
+  }
+
+  // ドライブの「バックアップ」フォルダ（1日1回、書き換える前の Excel を残す）
+  async function backupOnce(name, label) {
+    const folder = await SakuraDrive.folder('バックアップ', source.setup.folders.root);
+    const fname = `${name.replace(/\.xlsx$/, '')}_${label}.xlsx`;
+    if (await SakuraDrive.find(fname, folder.id)) return;
+    await SakuraDrive.copy(source.setup.files[name], fname, folder.id);
+  }
+  const stamp = (withTime) => { const t = now(); return t.slice(0, 10).replaceAll('-', '') + (withTime ? '-' + t.slice(11, 19).replaceAll(':', '') : ''); };
+
+  async function syncExcel() {
+    const pendingRows = visibleAttempts();
+    if (!pendingRows.length && !summaryNeedsUpdate) {
+      if (sync.state !== 'error') sync = { state: 'synced', message: source.kind === 'local' ? sync.message : 'Googleドライブ・学習実績Excelに保存済み', at: sync.at };
+      return;
+    }
+    try {
+      if (source.kind === 'drive' && (await md5Of('学習実績.xlsx')) !== resultsMd5) {
+        throw new Bad('Excelが更新されています。「Excelを再読込」で取り込んでください。');
+      }
+      if (lastRow + pendingRows.length > 3005) throw new Bad('学習履歴が3,000件に達しました。Excelの履歴行を拡張してください。');
+      sync = { state: 'pending', message: '学習実績Excelへ反映中…', at: sync.at };
+      const attempts = clone(legacy);
+      const payload = { '学習履歴': {}, '史上最強SPI3': {}, '全体の学習実績': {} };
+      const cols = (start) => (j) => String.fromCharCode(start + j);
+      pendingRows.forEach((a, k) => {
+        const i = lastRow + 1 + k;
+        attempts.push({ ...a, excelRow: i });
+        [i - 5, '史上最強SPI3', a.questionId, serial(a.at), a.understanding, a.note ?? '', a.planId ?? '', 1, '記録済み']
+          .forEach((v, j) => { payload['学習履歴'][`${cols(65)(j)}${i}`] = v; });
+      });
+      const last = latest(attempts);
+      original.forEach((q, k) => {
+        const r = 6 + k, a = last[q.id], count = attempts.filter((x) => x.questionId === q.id).length;
+        [a ? '着手' : '未着手', a ? serial(a.at) : '', a ? a.understanding : '', count, a ? a.note ?? '' : '', a ? a.excelRow - 5 : 0, a ? serial(a.at) : 0]
+          .forEach((v, j) => { payload['史上最強SPI3'][`${cols(69)(j)}${r}`] = v; });
+      });
+      Object.assign(payload['全体の学習実績'], {
+        A2: '本ごとの着手率', A3: '着手した問題数 ÷ 登録済み全666問。理解度は各問題の最新結果で確認できます。',
+        B5: '着手した割合', B6: Object.keys(last).length / original.length,
+      });
+      const next = await StudiardExcel.patchTracking(resultsBuf, payload, { '全体の学習実績': { B6: SUMMARY_FORMULA } });
+      if (source.kind === 'drive') {
+        await backupOnce('学習実績.xlsx', stamp(false));
+        if ((await md5Of('学習実績.xlsx')) !== resultsMd5) throw new Bad('保存中にExcelが変更されました。再読込してください。');
+        const res = await SakuraDrive.upload({ fileId: source.setup.files['学習実績.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
+        resultsMd5 = res.md5Checksum || (await md5Of('学習実績.xlsx'));
+      } else lastExcel = next;
+      pendingRows.forEach((a, k) => { a.excelRow = lastRow + 1 + k; });
+      useResults(next);
+      await persist();
+      sync = { state: 'synced', message: source.kind === 'local' ? '開発用：Excelへの反映を確認しました（ファイルは変更しません）' : '学習実績Excelに保存済み', at: nowIso() };
+    } catch (e) {
+      sync = { state: 'error', message: e.message, at: sync.at };
+    }
+  }
+
+  // しおり.xlsx（bookmarks.py export）：しおりを変えるたびに書き出す閲覧用ファイル
+  async function exportBookmarks() {
+    const lastBy = {};
+    for (const a of [...legacy, ...state.attempts.filter((a) => !a.excelRow)].sort((x, y) => (String(x.at ?? '') < String(y.at ?? '') ? -1 : String(x.at ?? '') > String(y.at ?? '') ? 1 : 0))) lastBy[a.questionId] = a;
+    const rows = Object.entries(state.bookmarks || {}).map(([qid, b]) => {
+      const q = questions[qid] || {}, a = lastBy[qid];
+      return [qid, q.groupId ?? '', String(q.number || ''), q.category ?? '', q.page ?? '', String(b.at ?? '').slice(0, 10), b.note ?? '',
+        a ? a.understanding ?? '' : '未着手', a ? String(a.at ?? '').slice(0, 16).replace('T', ' ') : ''];
+    });
+    const key = (r) => String(r[4]).padStart(4, '0') + '\u0000' + r[0];
+    rows.sort((x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0));
+    const bytes = await StudiardExcel.buildBookmarks(rows);
+    if (source.kind === 'local') { lastExcel = bytes; return; }
+    const id = source.setup.files['しおり.xlsx'];
+    const res = await SakuraDrive.upload({ name: 'しおり.xlsx', parentId: source.setup.folders.root, fileId: id, data: new Blob([bytes]), mimeType: StudiardExcel.XLSX_MIME });
+    if (!id) {
+      source.setup.files['しおり.xlsx'] = res.id;
+      await SakuraDrive.upload({ fileId: source.setupId, data: JSON.stringify(source.setup, null, 1), mimeType: 'application/json' });
+    }
+  }
+
+  // ---------- 計画変更（replan.py） ----------
+  const addDays = (day, n) => new Date(Date.parse(day + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+  const daysBetween = (a, b) => Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
+  function attemptDay(at) {
+    const s = String(at);
+    if (/(Z|[+-]\d\d:?\d\d)$/.test(s)) return new Date(Date.parse(s) + 9 * 3600000).toISOString().slice(0, 10);
+    return s.slice(0, 10);
+  }
+  // Python の json.dumps(..., ensure_ascii=False, sort_keys=True) と同じ文字列
+  const pyDumps = (v) => Array.isArray(v) ? '[' + v.map(pyDumps).join(', ') + ']'
+    : v && typeof v === 'object' ? '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ': ' + pyDumps(v[k])).join(', ') + '}'
+    : JSON.stringify(v ?? null);
+  async function sha1(text) {
+    const buf = await crypto.subtle.digest('SHA-1', new TextEncoder().encode(text));
+    return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  async function replanCompute(sched, attempts, today) {
+    const planDone = new Set(attempts.map((a) => a.planId).filter(Boolean));
+    const solvedOn = new Set(attempts.filter((a) => a.at).map((a) => a.questionId + '|' + attemptDay(a.at)));
+    const items = new Map(sched.map((p) => [p.id, p]));
+    const cur = new Map(sched.map((p) => [p.id, p.day]));
+    const done = (pid, day) => planDone.has(pid) || solvedOn.has(items.get(pid).questionId + '|' + day);
+    const fixed = new Set([...cur].filter(([pid, d]) => d < today && done(pid, d)).map(([pid]) => pid));
+    const steps = [];
+    const pendingDays = [...cur].filter(([pid, d]) => d < today && !fixed.has(pid)).map(([, d]) => d);
+    if (!pendingDays.length) return { moves: [], steps: [], signature: '' };
+    let d = pendingDays.reduce((a, b) => (a < b ? a : b));
+    while (d < today) {
+      const onDay = [...cur].filter(([, x]) => x === d).map(([pid]) => pid);
+      const rest = onDay.filter((pid) => !fixed.has(pid) && !done(pid, d));
+      if (rest.length) {
+        if (rest.length * 2 >= onDay.length) {
+          for (const [pid, x] of [...cur]) if (x >= d && !fixed.has(pid) && !(x === d && !rest.includes(pid))) cur.set(pid, addDays(x, 1));
+          steps.push({ day: d, total: onDay.length, rest: rest.length, action: '延期' });
+        } else {
+          for (const pid of rest) cur.set(pid, addDays(d, 1));
+          steps.push({ day: d, total: onDay.length, rest: rest.length, action: '翌日に追加' });
+        }
+      }
+      for (const pid of onDay) if (!rest.includes(pid)) fixed.add(pid);
+      d = addDays(d, 1);
+    }
+    const moves = [];
+    for (const p of sched) {
+      const after = cur.get(p.id);
+      if (after !== p.day) moves.push({ id: p.id, questionId: p.questionId, kind: p.kind ?? null, category: p.category ?? null, before: p.day, after });
+    }
+    return { moves, steps, signature: moves.length ? await sha1(pyDumps(moves)) : '' };
+  }
+
+  function replanSummarize(sched, result) {
+    const count = (rows) => {
+      const out = {};
+      for (const [day, kind] of rows) { const c = (out[day] ||= { fresh: 0, review: 0 }); c[kind === '初回' ? 'fresh' : 'review'] += 1; }
+      return out;
+    };
+    const moved = Object.fromEntries(result.moves.map((m) => [m.id, m.after]));
+    const before = count(sched.map((p) => [p.day, p.kind]));
+    const after = count(sched.map((p) => [moved[p.id] ?? p.day, p.kind]));
+    const days = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
+    const zero = { fresh: 0, review: 0 };
+    const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
+    const changed = days.filter((d) => !same(before[d], after[d])).map((d) => ({ day: d, before: before[d] || zero, after: after[d] || zero }));
+    const maxKey = (o) => { const k = Object.keys(o); return k.length ? k.reduce((a, b) => (a > b ? a : b)) : null; };
+    return { days: changed, lastBefore: maxKey(before), lastAfter: maxKey(after) };
+  }
+
+  // book_learning.py replan()：最新の学習計画.xlsx を読み直してから計算し、確認済みの内容と同じなら書き込む
+  async function replan(applySignature, today = todayJst()) {
+    if (source.kind === 'drive') planBuf = await readFile('学習計画.xlsx', 'buffer');
+    const book = readBook(planBuf);
+    refreshPlan(book);
+    const result = await replanCompute(schedule, [...legacy, ...visibleAttempts()], today);
+    const summary = replanSummarize(schedule, result);
+    if (applySignature === undefined) return { ...result, ...summary };
+    if (applySignature !== result.signature || !result.moves.length) throw new Bad('予定が変わりました。もう一度「計画変更」を押して内容を確認してください。');
+    const ws = book.Sheets[PLAN_SHEET];
+    const moves = new Map(result.moves.map((m) => [m.id, m]));
+    const header = val(ws.H5) !== '元の着手予定日' ? { ref: 'H5', styleFrom: 'G5', text: '元の着手予定日' } : null;
+    const range = XLSX.utils.decode_range(ws['!ref']);
+    const edits = [];
+    for (let r = 5; r <= range.e.r; r++) {
+      const m = moves.get(val(cellAt(ws, r, 0)));
+      if (!m) continue;
+      const n = r + 1, e = cellAt(ws, r, 4), g = cellAt(ws, r, 6), h = cellAt(ws, r, 7);
+      const old = isDate(e) ? serialToIso(e.v).slice(0, 10) : null;
+      if (!old || old !== m.before) throw new Bad('学習計画が変わったため反映できません。もう一度「計画変更」を押してください。');
+      const delta = daysBetween(old, m.after);
+      const hEmpty = !h || h.v === undefined || h.v === null || h.v === '';
+      edits.push({ e: `E${n}`, g: `G${n}`, h: `H${n}`, newE: daysBetween('1899-12-30', m.after), newG: isDate(g) ? g.v + delta : undefined, newH: hEmpty ? e.v : undefined });
+    }
+    if (edits.length !== moves.size) throw new Bad('学習計画の一部が見つかりません。もう一度「計画変更」を押してください。');
+    const next = await StudiardExcel.patchPlan(planBuf, PLAN_SHEET, edits, header);
+    if (source.kind === 'drive') {
+      const folder = await SakuraDrive.folder('バックアップ', source.setup.folders.root);
+      await SakuraDrive.copy(source.setup.files['学習計画.xlsx'], `学習計画_計画変更前_${stamp(true)}.xlsx`, folder.id);
+      await SakuraDrive.upload({ fileId: source.setup.files['学習計画.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
+    } else lastExcel = next;
+    planBuf = next;
+    refreshPlan(readBook(next));
+    return { ...result, ...summary };
+  }
+
+  const pending = new Map(); // 採点したが、まだ結果（理解度）を選んでいない回答
+
+  // ---------- /api/... の受け付け ----------
+  async function handle(method, path, b) {
+    if (method === 'GET') {
+      if (path === 'state') return [200, publicState()];
+      if (path === 'sync-status') return [200, sync];
+      if (path === 'backup') return [200, { version: 1, state }];
+      const m = path.match(/^(question|view)\/(.+)$/);
+      if (m) {
+        const q = questions[decodeURIComponent(m[2])];
+        if (!q) return [404, { error: '問題が見つかりません' }];
+        prefetchAround(q);
+        if (m[1] === 'view') return [200, q];
+        const out = Object.fromEntries(Object.entries(q).filter(([k]) => !['answer', 'explanation', 'answerImage', 'answerPage'].includes(k)));
+        out.targetSeconds = targetSeconds(q, state.practiceTiming);
+        return [200, out];
+      }
+      return [404, { error: 'Not found' }];
+    }
+
+    if (path === 'timing') {
+      const scope = b.scope, k = b.key, value = b.seconds ?? null;
+      if (!['chapters', 'questions'].includes(scope)) throw new Bad('設定対象を確認してください。');
+      const valid = scope === 'questions' ? k in questions : original.some((q) => q.category === k);
+      if (!valid) throw new Bad('設定対象が見つかりません。');
+      if (value !== null && (!Number.isInteger(value) || value < 1 || value > 3600)) throw new Bad('目標時間は1〜3600秒で入力してください。');
+      return [200, await mutate(b, () => {
+        state.practiceTiming ||= {};
+        const settings = (state.practiceTiming[scope] ||= {});
+        if (value === null) delete settings[k]; else settings[k] = value;
+      })];
+    }
+
+    if (path === 'grade') {
+      const q = questions[key(b, 'questionId')];
+      if (!q) throw new Bad(`'${b.questionId}'`);
+      const answer = clean(b.answer ?? ''), unknown = !!b.unknown, token = uuid();
+      if (!unknown && !answer) throw new Bad('回答を入力してください。');
+      if (b.timed) {
+        const run = clean(b.requestId ?? '', 100);
+        if (!run) throw new Bad('問題を開き直してください。');
+        const existing = state.attempts.find((a) => a.requestId === run);
+        if (existing) {
+          if (existing.questionId !== q.id) throw new Bad('問題と記録が一致しません。');
+          return [200, { ...existing, saved: true, token: existing.token, expected: q.answer, answerImage: q.answerImage ?? null, manual: q.manual, ...publicState() }];
+        }
+        const target = targetSeconds(q, state.practiceTiming), elapsed = elapsedMs(b);
+        const entry = {
+          questionId: q.id, answer, unknown, correct: unknown ? false : q.manual ? null : matches(answer, q.answer),
+          category: q.category, seconds: elapsed / 1000, elapsedMs: elapsed, targetSeconds: target,
+          day: clean(b.day ?? '', 10), hint: !!b.hint, timed: true, requestId: run,
+        };
+        const result = { ...entry, token, expected: q.answer, explanation: '', answerImage: q.answerImage ?? null, manual: q.manual, saved: false };
+        if (entry.correct === true) {
+          const pub = await mutate(b, () => {
+            const plan = clean(b.planId ?? '', 200);
+            if (plan && !schedule.some((p) => p.id === plan && p.questionId === q.id)) throw new Bad('問題と学習予定を確認してください。');
+            Object.assign(entry, { id: uuid(), token, understanding: correctLabel(elapsed, target), mistake: '', note: '', at: now(), planId: plan });
+            state.attempts.push(entry);
+          });
+          Object.assign(result, { saved: true, understanding: entry.understanding }, pub);
+        } else remember(token, entry);
+        return [200, result];
+      }
+      const entry = {
+        questionId: q.id, answer, unknown, correct: q.manual ? null : unknown ? false : matches(answer, q.answer),
+        category: q.category, seconds: Math.max(0, Math.min(14400, pyInt(b.seconds ?? 0))), day: clean(b.day ?? '', 10), hint: !!b.hint,
+      };
+      remember(token, entry);
+      return [200, { ...entry, token, expected: q.answer, explanation: q.verified || q.source === 'オリジナル' ? q.explanation : '', answerImage: q.answerImage ?? null, manual: q.manual }];
+    }
+
+    if (path === 'attempt') {
+      const token = key(b, 'token');
+      const result = await mutate(b, () => {
+        if (state.attempts.some((x) => x.token === token)) return;
+        if (!pending.has(token)) throw new Bad(`'${token}'`);
+        const a = clone(pending.get(token));
+        let u = b.understanding ?? null;
+        if (a.unknown) a.correct = false;
+        else if (a.correct === null) {
+          if (typeof b.manualCorrect !== 'boolean') throw new Bad('原画像と照合して正誤を選んでください。');
+          a.correct = b.manualCorrect;
+        }
+        if (a.correct && a.timed) u = correctLabel(a.elapsedMs, a.targetSeconds);
+        if (!(a.correct ? CORRECT_LABELS : INCORRECT_LABELS).includes(u)) throw new Bad('正誤に合う回答結果を選んでください。');
+        if (b.planId && !schedule.some((p) => p.id === b.planId && p.questionId === a.questionId)) throw new Bad('問題と学習予定の対応を確認してください。');
+        Object.assign(a, { id: uuid(), token, understanding: u, mistake: a.correct ? '' : u, note: clean('note' in b ? b.note : ''), at: now(), planId: clean(b.planId ?? '', 200) });
+        state.attempts.push(a);
+      });
+      pending.delete(token);
+      return [200, result];
+    }
+
+    if (path === 'bookmark') {
+      const ids = b.questionIds || [];
+      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some((i) => !(i in questions))) throw new Bad('しおりの問題を確認してください。');
+      let note = b.note ?? null;
+      const on = b.on === undefined ? true : !!b.on;
+      if (note !== null) note = clean(note, 500);
+      return [200, await mutate(b, () => {
+        const bm = (state.bookmarks ||= {});
+        for (const i of ids) {
+          if (on) {
+            const x = (bm[i] ||= { at: now(), note: '' });
+            if (note !== null && ids.length === 1) x.note = note;
+          } else delete bm[i];
+        }
+      }).then((r) => { exportBookmarks().catch((e) => console.warn('しおりExcelの書き出しに失敗:', e)); return r; })];
+    }
+
+    if (path === 'day') {
+      return [200, await mutate(b, () => {
+        const p = state.plan.find((p) => p.day === b.day);
+        if (!p) throw new Bad('');
+        const minutes = pyInt(b.actualMinutes ?? 0);
+        if (minutes < 0 || minutes > 1440 || !['未着手', '学習中', '完了', '見送り'].includes(b.status)) throw new Bad('学習時間・状態を確認してください。');
+        Object.assign(p, { status: b.status, actualMinutes: minutes, note: clean('note' in b ? b.note : '') });
+      })];
+    }
+
+    if (path === 'material') return [200, await mutate(b, () => saveMaterial(b))];
+    if (path === 'proposals') return [200, await mutate(b, () => 0)];
+
+    if (path === 'decision') {
+      return [200, await mutate(b, () => {
+        const c = state.changes.find((c) => c.id === b.id);
+        if (!c) throw new Bad('');
+        if (c.status !== '確認待ち') throw new Bad('この提案は処理済みです。');
+        if (b.approve) {
+          for (const e of c.edits) {
+            const p = state.plan.find((p) => p.day === e.day);
+            if (!p) throw new Bad('');
+            if (Object.entries(e.before).some(([k, v]) => JSON.stringify(p[k]) !== JSON.stringify(v))) throw new Bad('予定が変わったため、この提案は適用できません。見送って提案を作り直してください。');
+            Object.assign(p, e.after);
+          }
+        }
+        c.status = b.approve ? '承認済み' : '見送り';
+        c.decided = now();
+      })];
+    }
+
+    if (path === 'fermi') {
+      return [200, await mutate(b, () => {
+        state.sessions.push({ id: uuid(), at: now(), day: clean(key(b, 'day'), 10), topic: clean(key(b, 'topic'), 200), response: clean(key(b, 'response'), 5000), minutes: Math.max(0, Math.min(240, pyInt(b.minutes ?? 0))) });
+      })];
+    }
+
+    if (path === 'migrate') {
+      return [200, await mutate(b, () => { if (!state.migrated) throw new Bad('この操作はMac版で行ってください。'); })];
+    }
+
+    if (path === 'sync') { scheduleExcel(0); return [200, publicState()]; }
+
+    if (path === 'reload') {
+      // server.py /api/reload：ドライブの Excel と問題データを読み直す
+      return [200, await withLock(async () => {
+        original = JSON.parse(await readFile('questions.json'));
+        questions = Object.fromEntries(original.map((q) => [q.id, q]));
+        for (const q of original) q.targetSeconds = targetSeconds(q, state.practiceTiming);
+        await loadExcel();
+        state.revision += 1;
+        await persist();
+        sync = { state: 'pending', message: 'Excelを再読込しました・記録を同期中', at: sync.at };
+        scheduleExcel(300);
+        return publicState();
+      })];
+    }
+
+    if (path === 'replan-preview') return [200, await withLock(() => replan())];
+    if (path === 'replan-apply') {
+      return [200, await withLock(async () => {
+        const result = await replan(clean(b.signature ?? '', 100));
+        state.revision += 1;
+        await persist();
+        return { ...publicState(), replan: result };
+      })];
+    }
+    return [404, { error: 'Not found' }];
+  }
+
+  function remember(token, entry) {
+    pending.set(token, entry);
+    if (pending.size > 500) pending.delete(pending.keys().next().value);
+  }
+
+  // 教材の表紙（画像を縮めて、ドライブの app-assets に保存）
+  async function saveMaterial(b) {
+    const title = clean(b.title ?? '', 200);
+    if (!title) throw new Bad('タイトルを入力してください。');
+    const mid = b.id || uuid();
+    const old = state.materials.find((m) => m.id === mid) || {};
+    let cover = old.cover || '';
+    if (b.removeCover) cover = '';
+    if (b.coverData) {
+      if (source.kind === 'local') throw new Bad('開発用モードでは表紙を変更できません。');
+      const encoded = String(b.coverData).split(',')[1] || '';
+      const raw = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0));
+      if (raw.length > 2_000_000) throw new Bad('2MB以下の表紙画像を選んでください。');
+      const bmp = await createImageBitmap(new Blob([raw]));
+      const scale = Math.min(1, 600 / bmp.width, 900 / bmp.height);
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.max(1, Math.round(bmp.width * scale)); canvas.height = Math.max(1, Math.round(bmp.height * scale));
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      const jpg = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
+      const name = uuid() + '.jpg';
+      const res = await SakuraDrive.upload({ name, parentId: source.setup.folders.appAssets, data: jpg, mimeType: 'image/jpeg' });
+      source.setup.appAssets[name] = res.id;
+      await SakuraDrive.upload({ fileId: source.setupId, data: JSON.stringify(source.setup, null, 1), mimeType: 'application/json' });
+      await StudiardKV.set('setup', source.setup);
+      cover = '/assets/' + name;
+    }
+    const row = { ...old, id: mid, title, cover };
+    state.materials = [...state.materials.filter((m) => m.id !== mid), row];
+  }
+
+  // ---------- 写真の先読み ----------
+  const fetched = new Set();
+  const queue = [];
+  let running = 0;
+  function imagesOf(q) {
+    const out = new Set();
+    const walk = (v) => {
+      if (typeof v === 'string') {
+        if (v.startsWith('/book-assets/')) out.add(v);
+        else if (v.startsWith('[') || v.startsWith('{')) { try { walk(JSON.parse(v)); } catch {} }
+      } else if (Array.isArray(v)) v.forEach(walk);
+      else if (v && typeof v === 'object') Object.values(v).forEach(walk);
+    };
+    walk(q);
+    return [...out];
+  }
+  function enqueue(urls, front = false) {
+    const fresh = urls.filter((u) => !fetched.has(u));
+    fresh.forEach((u) => fetched.add(u));
+    if (front) queue.unshift(...fresh); else queue.push(...fresh);
+    pump();
+  }
+  function pump() {
+    while (running < 3 && queue.length) {
+      const url = queue.shift();
+      running++;
+      fetch(url).then((r) => { if (r.status === 401) { queue.length = 0; fetched.delete(url); } }).catch(() => fetched.delete(url)).finally(() => { running--; pump(); });
+    }
+  }
+  // 開いた問題の画像（解答も含む）と、その後の数問ぶんを先に取っておく
+  function prefetchAround(q) {
+    enqueue(imagesOf(q), true);
+    const i = original.indexOf(q);
+    for (const next of original.slice(i + 1, i + 4)) enqueue(imagesOf(next));
+  }
+  // 前の学習日（前日の復習）・今日・次の学習日の予定の画像を取っておく
+  function prefetchPlanned() {
+    const days = [...new Set(schedule.map((x) => x.day))].sort();
+    const today = todayJst();
+    let idx = days.findIndex((d) => d >= today);
+    if (idx < 0) idx = days.length;
+    const pick = [days[idx], days[idx - 1], days[idx + 1]].filter(Boolean);
+    for (const day of pick) for (const item of schedule.filter((x) => x.day === day)) if (questions[item.questionId]) enqueue(imagesOf(questions[item.questionId]));
+  }
+
+  // 「写真をすべて保存」：まだ端末に無い画像だけを取ってくる
+  const CACHE = 'studiard-images-v1';
+  const cacheKey = (name) => `${new URL('.', location.href).href}__img__/bookAssets/${encodeURIComponent(name)}`;
+  async function imageStatus() {
+    const names = source?.kind === 'drive' ? Object.keys(source.setup.bookAssets || {}) : [];
+    const cache = await caches.open(CACHE);
+    const have = new Set((await cache.keys()).map((r) => r.url));
+    return { total: names.length, missing: names.filter((n) => !have.has(cacheKey(n))) };
+  }
+  async function downloadAll(onProgress) {
+    const { total, missing } = await imageStatus();
+    let done = total - missing.length, i = 0, stopped = false;
+    onProgress(done, total);
+    await Promise.all(Array.from({ length: 6 }, async () => {
+      while (!stopped && i < missing.length) {
+        const name = missing[i++];
+        try {
+          const r = await fetch('/book-assets/' + encodeURIComponent(name));
+          if (r.status === 401) { stopped = true; break; }
+          if (r.ok) { await r.arrayBuffer(); done++; }
+        } catch {}
+        onProgress(done, total);
+      }
+    }));
+    return { done, total, stopped };
+  }
+
+  function install() {
+    const passthrough = window.fetch.bind(window);
+    window.fetch = async (input, init = {}) => {
+      const url = new URL(typeof input === 'string' ? input : input.url, location.href);
+      if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return passthrough(input, init);
+      const method = (init.method || (typeof input === 'string' ? 'GET' : input.method) || 'GET').toUpperCase();
+      let status, body;
+      try {
+        if (!state) [status, body] = [503, { error: 'まだデータを読み込んでいます。' }];
+        else [status, body] = await handle(method, url.pathname.slice(5), init.body ? JSON.parse(init.body) : {});
+      } catch (e) {
+        if (e instanceof Conflict) [status, body] = [409, { error: e.message }];
+        else if (e instanceof Bad) [status, body] = [400, { error: e.message || '入力を確認してください。' }];
+        else [status, body] = [500, { error: '保存できませんでした。' + e.message }];
+      }
+      return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json; charset=utf-8' } });
+    };
+  }
+
+  return { load, install, publicState, imageStatus, downloadAll, _test: { matches, fraction, norm, syncExcel: () => withLock(syncExcel), replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return sync; }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
+})();

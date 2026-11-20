@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studiard 初期設定</title>
+<style>
+  :root { --bg:#f6f7f5; --card:#fff; --text:#1f2a24; --muted:#5d6b63; --accent:#285b45; --ok:#2e7d4f; --ng:#b3261e; --warn:#8a5a00; --line:#dfe5e1; --bar:#e4ebe7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151a17; --card:#1e2521; --text:#e7ece9; --muted:#9aa8a0; --accent:#6fbf98; --ok:#7fd3a3; --ng:#ff8a80; --warn:#f0c36b; --line:#2f3934; --bar:#2a332e; } }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; line-height:1.6; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  h2 { font-size:1.05rem; margin:0 0 8px; display:flex; gap:8px; align-items:center; }
+  .num { display:inline-grid; place-items:center; width:1.6em; height:1.6em; border-radius:50%; background:var(--accent); color:var(--card); font-size:.85rem; flex:none; }
+  p { margin:0 0 8px; }
+  .lead, .note { color:var(--muted); }
+  .note { font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card.off { opacity:.5; pointer-events:none; }
+  button, .pick { font:inherit; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:var(--card); cursor:pointer; display:inline-block; margin:4px 8px 4px 0; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  table { width:100%; border-collapse:collapse; font-size:.92rem; margin-top:8px; }
+  td { padding:6px 4px; border-top:1px solid var(--line); vertical-align:top; }
+  td.state { white-space:nowrap; width:1%; }
+  .ok { color:var(--ok); } .ng { color:var(--ng); } .warn { color:var(--warn); }
+  label.check { display:flex; gap:8px; align-items:flex-start; margin-top:10px; }
+  .bar { height:12px; background:var(--bar); border-radius:6px; overflow:hidden; margin:10px 0 6px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
+  ol.log { margin:8px 0 0; padding-left:1.4em; font-size:.92rem; }
+  ol.log li { margin:2px 0; word-break:break-all; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Studiard 初期設定</h1>
+  <p class="lead">Macにある本の画像・問題データ・Excel・学習記録を、Googleドライブの「Studiard」フォルダへ移します。最初に1回だけ行う作業です。</p>
+
+  <section class="card" id="step1">
+    <h2><span class="num">1</span>Googleでログイン</h2>
+    <button id="login">Googleでログイン</button>
+    <p id="loginState" class="note"></p>
+  </section>
+
+  <section class="card off" id="step2">
+    <h2><span class="num">2</span>「sakura_test」フォルダを選ぶ</h2>
+    <p class="note">デスクトップの <b>sakura_test</b> フォルダを選んでください。必要なファイルだけを自動で探します。フォルダ全体がアップロードされるわけではありません。</p>
+    <label class="pick" for="folder">フォルダを選ぶ</label>
+    <input type="file" id="folder" webkitdirectory multiple>
+    <table id="found"></table>
+    <label class="check" id="overwriteBox" hidden><input type="checkbox" id="overwrite"><span>ドライブにすでにある Excel・問題データ・学習記録を、Macの内容で<b>上書きする</b>（上書き前のファイルはドライブの「バックアップ」フォルダに残します）</span></label>
+  </section>
+
+  <section class="card off" id="step3">
+    <h2><span class="num">3</span>ドライブへアップロード</h2>
+    <button id="start">アップロードを始める</button>
+    <div class="bar"><div id="bar"></div></div>
+    <p id="progress" class="note">まだ始めていません。</p>
+    <ol class="log" id="log"></ol>
+  </section>
+</main>
+<script src="config.js"></script>
+<script src="drive.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const cfg = window.SAKURA_CONFIG || {};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const mb = (n) => (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + 'MB';
+const log = (html, cls = '') => { const li = document.createElement('li'); li.className = cls; li.innerHTML = html; $('log').appendChild(li); li.scrollIntoView({ block: 'nearest' }); };
+const enable = (id, on) => $(id).classList.toggle('off', !on);
+
+// アップロードするもの（ドライブ上の名前と置き場所）
+const SINGLES = [
+  { key: 'questions', label: '問題データ（questions.json）', drive: 'questions.json', required: true, match: (p) => p.endsWith('/books/spi3/questions.json'), mime: 'application/json' },
+  { key: 'state', label: '学習記録（state.json）', drive: 'state.json', required: true, match: (p) => p.endsWith('/live/state.json'), mime: 'application/json' },
+  { key: 'results', label: '学習実績.xlsx', drive: '学習実績.xlsx', required: true, match: (p) => isExcel(p, '学習実績.xlsx') },
+  { key: 'plan', label: '学習計画.xlsx', drive: '学習計画.xlsx', required: true, match: (p) => isExcel(p, '学習計画.xlsx') },
+  { key: 'bookmarks', label: 'しおり.xlsx', drive: 'しおり.xlsx', required: false, match: (p) => isExcel(p, 'しおり.xlsx') },
+  { key: 'cover', label: '本の表紙画像', drive: 'book-spi3-cover.jpg', dir: 'appAssets', required: false, match: (p) => p.endsWith('/live/assets/book-spi3-cover.jpg') },
+];
+const XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+function isExcel(p, name) { const parts = p.split('/'); return parts.at(-1) === name && parts.at(-2)?.startsWith('本EXCE') ; }
+const isAsset = (p) => /\/books\/spi3\/assets\/[^/]+\.(jpe?g|png|webp)$/i.test(p) && !p.split('/').at(-1).startsWith('.');
+
+let picked = null; // { singles: {key: File}, assets: [File], info: {} }
+
+(async () => {
+  try { await SakuraDrive.init(cfg.googleClientId); $('loginState').textContent = '「Googleでログイン」を押してください。'; }
+  catch (e) { $('login').disabled = true; $('loginState').innerHTML = `<span class="ng">${esc(e.message)}</span>`; }
+})();
+
+$('login').onclick = async () => {
+  try {
+    await SakuraDrive.signIn(true);
+    $('loginState').innerHTML = '<span class="ok">✓ ログインしました。</span>';
+    $('login').disabled = true;
+    enable('step2', true);
+    if (picked) await preview();
+  } catch (e) { $('loginState').innerHTML = `<span class="ng">${esc(e.message)}</span>`; }
+};
+
+$('folder').onchange = async (ev) => {
+  const files = [...ev.target.files];
+  const singles = {}; const assets = []; const info = {};
+  for (const f of files) {
+    const p = '/' + (f.webkitRelativePath || f.name).normalize('NFC');
+    if (isAsset(p)) { assets.push(f); continue; }
+    for (const s of SINGLES) if (!singles[s.key] && s.match(p)) singles[s.key] = f;
+  }
+  try {
+    if (singles.questions) info.questions = JSON.parse(await singles.questions.text()).length;
+  } catch { info.questionsError = true; }
+  try {
+    if (singles.state) {
+      const st = JSON.parse(await singles.state.text());
+      if (st.format !== 'studiard-state') throw new Error();
+      info.state = st;
+    }
+  } catch { info.stateError = true; }
+  picked = { singles, assets, info, total: files.length };
+  await preview();
+};
+
+async function preview() {
+  const { singles, assets, info } = picked;
+  const rows = [];
+  let ok = true;
+  for (const s of SINGLES) {
+    const f = singles[s.key];
+    let state, detail = '';
+    if (!f) { state = s.required ? '<span class="ng">見つかりません</span>' : '<span class="note">なし（任意）</span>'; ok = ok && !s.required; }
+    else { state = '<span class="ok">✓</span>'; detail = mb(f.size); }
+    if (s.key === 'questions' && f) {
+      if (info.questionsError) { state = '<span class="ng">読めません</span>'; ok = false; } else detail += `・${info.questions}問`;
+    }
+    if (s.key === 'state' && f) {
+      if (info.stateError) { state = '<span class="ng">形式が違います</span>'; ok = false; }
+      else detail += `・記録${info.state.state.attempts.length}件・${esc(info.state.exportedAt.slice(0, 16).replace('T', ' '))} 書き出し`;
+    }
+    rows.push(`<tr><td>${esc(s.label)}<br><span class="note">${detail}</span></td><td class="state">${state}</td></tr>`);
+  }
+  const assetBytes = assets.reduce((a, f) => a + f.size, 0);
+  if (!assets.length) ok = false;
+  rows.push(`<tr><td>本の画像<br><span class="note">${assets.length}枚・${mb(assetBytes)}</span></td><td class="state">${assets.length ? '<span class="ok">✓</span>' : '<span class="ng">見つかりません</span>'}</td></tr>`);
+  $('found').innerHTML = rows.join('');
+  if (!ok) {
+    $('found').insertAdjacentHTML('beforeend', `<tr><td colspan="2" class="ng">必要なファイルがそろっていません。選んだのが「sakura_test」フォルダか確認してください。学習記録（state.json）がない場合は、先に書き出しが必要です。</td></tr>`);
+  }
+  // ドライブにすでにあるか確認
+  $('overwriteBox').hidden = true;
+  if (ok && SakuraDrive.signedIn()) {
+    try {
+      const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+      if (root) {
+        const names = new Set((await SakuraDrive.list(root.id)).map((f) => f.name));
+        const already = SINGLES.filter((s) => !s.dir && singles[s.key] && names.has(s.drive));
+        if (already.length) {
+          $('overwriteBox').hidden = false;
+          $('found').insertAdjacentHTML('beforeend', `<tr><td colspan="2" class="warn">ドライブにすでにあります：${already.map((s) => esc(s.drive)).join('、')}。上書きしない場合は、そのまま残します。</td></tr>`);
+        }
+      }
+    } catch (e) { $('found').insertAdjacentHTML('beforeend', `<tr><td colspan="2" class="ng">${esc(e.message)}</td></tr>`); }
+  }
+  enable('step3', ok && SakuraDrive.signedIn());
+}
+
+async function pool(items, size, fn) {
+  let i = 0;
+  const workers = Array.from({ length: Math.min(size, items.length) }, async () => { while (i < items.length) { const item = items[i++]; await fn(item); } });
+  await Promise.all(workers);
+}
+
+$('start').onclick = async () => {
+  if (!picked) return;
+  $('start').disabled = true; $('folder').disabled = true; $('log').innerHTML = '';
+  const overwrite = $('overwrite').checked;
+  try {
+    if (SakuraDrive.minutesLeft() < 30) await SakuraDrive.signIn(false);
+    const root = await SakuraDrive.folder(cfg.driveFolderName);
+    const dirs = {
+      bookAssets: await SakuraDrive.folder('book-assets', root.id),
+      appAssets: await SakuraDrive.folder('app-assets', root.id),
+    };
+    log(`✓ フォルダ「${esc(root.name)}」を用意しました`, 'ok');
+
+    // 既存ファイルの一覧（続きから再開できるように）
+    const rootFiles = new Map((await SakuraDrive.list(root.id)).map((f) => [f.name, f]));
+    const appFiles = new Map((await SakuraDrive.list(dirs.appAssets.id)).map((f) => [f.name, f]));
+    const bookFiles = new Map((await SakuraDrive.list(dirs.bookAssets.id)).map((f) => [f.name, f]));
+
+    const prevSetup = rootFiles.get('setup.json');
+    const setup = { format: 'studiard-setup', version: 1, folders: { root: root.id, bookAssets: dirs.bookAssets.id, appAssets: dirs.appAssets.id }, files: {}, appAssets: {}, bookAssets: {} };
+
+    // 1) 1つずつのファイル
+    let backupDir = null;
+    for (const s of SINGLES) {
+      const file = picked.singles[s.key];
+      if (!file) continue;
+      const parent = s.dir ? dirs[s.dir] : root;
+      const existing = (s.dir ? appFiles : rootFiles).get(s.drive);
+      if (existing && s.dir && Number(existing.size) === file.size) { setup.appAssets[s.drive] = existing.id; continue; }
+      if (existing && !s.dir && !overwrite) {
+        log(`・${esc(s.drive)}：ドライブにあるものをそのまま使います`);
+        (s.dir ? setup.appAssets : setup.files)[s.drive] = existing.id;
+        continue;
+      }
+      if (existing && !s.dir) {
+        backupDir ||= await SakuraDrive.folder('バックアップ', root.id);
+        const stamp = new Date().toLocaleString('sv-SE').replace(/[-: ]/g, '').slice(0, 12);
+        await SakuraDrive.copy(existing.id, `${s.drive.replace(/(\.\w+)$/, '')}_上書き前_${stamp}${s.drive.match(/\.\w+$/)[0]}`, backupDir.id);
+      }
+      $('progress').textContent = `${s.drive} を送っています…`;
+      const res = await SakuraDrive.upload({ name: s.drive, parentId: parent.id, data: file, mimeType: s.mime || (s.drive.endsWith('.xlsx') ? XLSX : file.type || 'application/octet-stream'), fileId: existing?.id });
+      (s.dir ? setup.appAssets : setup.files)[s.drive] = res.id;
+      log(`✓ ${esc(s.drive)} を${existing ? '上書き' : 'アップロード'}しました（${mb(file.size)}）`, 'ok');
+    }
+
+    // 2) 本の画像（同じ名前・同じ大きさのものは飛ばす＝続きから再開）
+    const todo = [];
+    for (const f of picked.assets) {
+      const ex = bookFiles.get(f.name);
+      if (ex && Number(ex.size) === f.size) setup.bookAssets[f.name] = ex.id;
+      else todo.push({ file: f, existing: ex });
+    }
+    const totalBytes = todo.reduce((a, t) => a + t.file.size, 0);
+    let doneBytes = 0, doneCount = 0, failed = [];
+    const skipped = picked.assets.length - todo.length;
+    if (skipped) log(`・本の画像 ${skipped}枚はアップロード済みなので飛ばします`);
+    const show = () => {
+      $('bar').style.width = (totalBytes ? doneBytes / totalBytes * 100 : 100).toFixed(1) + '%';
+      $('progress').textContent = `本の画像：${doneCount} / ${todo.length}枚（${mb(doneBytes)} / ${mb(totalBytes)}）${failed.length ? `・失敗 ${failed.length}枚` : ''}`;
+    };
+    show();
+    await pool(todo, 4, async ({ file, existing }) => {
+      try {
+        const res = await SakuraDrive.upload({ name: file.name, parentId: dirs.bookAssets.id, data: file, mimeType: file.type || 'image/jpeg', fileId: existing?.id });
+        setup.bookAssets[file.name] = res.id;
+      } catch (e) {
+        failed.push(file.name);
+        if (e.status === 401) throw e;
+      }
+      doneBytes += file.size; doneCount++; show();
+    });
+    if (todo.length) log(`✓ 本の画像 ${todo.length - failed.length}枚をアップロードしました`, 'ok');
+    if (failed.length) log(`${failed.length}枚は送れませんでした（${esc(failed.slice(0, 5).join('、'))}${failed.length > 5 ? ' ほか' : ''}）。もう一度「アップロードを始める」を押すと、残りだけを送ります。`, 'ng');
+
+    // 3) 目録（どのファイルがどこにあるか）
+    setup.updatedAt = new Date().toISOString();
+    setup.complete = !failed.length;
+    await SakuraDrive.upload({ name: 'setup.json', parentId: root.id, data: JSON.stringify(setup, null, 1), mimeType: 'application/json', fileId: prevSetup?.id });
+    log(`✓ 目録（setup.json）を保存しました`, 'ok');
+    $('bar').style.width = '100%';
+    $('progress').innerHTML = failed.length
+      ? '<span class="warn">一部のファイルが残っています。もう一度「アップロードを始める」を押してください。</span>'
+      : `<span class="ok"><b>初期設定が完了しました。</b></span> <a href="https://drive.google.com/drive/folders/${root.id}" target="_blank" rel="noopener">ドライブで開く</a>`;
+  } catch (e) {
+    log(esc(e.message), 'ng');
+    $('progress').innerHTML = '<span class="ng">途中で止まりました。もう一度「アップロードを始める」を押すと、続きから再開します。</span>';
+  } finally {
+    $('start').disabled = false; $('folder').disabled = false;
+  }
+};
+</script>
+</body>
+</html>
