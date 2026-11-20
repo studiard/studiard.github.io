@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studiard 移行</title>
+<link rel="icon" href="favicon.png">
+<style>
+  :root { --bg:#f6f7f5; --card:#fff; --text:#1f2a24; --muted:#5d6b63; --accent:#285b45; --ok:#2e7d4f; --ng:#b3261e; --warn:#8a5a00; --line:#dfe5e1; --bar:#e4ebe7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151a17; --card:#1e2521; --text:#e7ece9; --muted:#9aa8a0; --accent:#6fbf98; --ok:#7fd3a3; --ng:#ff8a80; --warn:#f0c36b; --line:#2f3934; --bar:#2a332e; } }
+  * { box-sizing:border-box; }
+  [hidden] { display:none !important; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; line-height:1.6; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; }
+  h2 { font-size:1.05rem; margin:0 0 8px; display:flex; gap:8px; align-items:center; }
+  .num { display:inline-grid; place-items:center; width:1.6em; height:1.6em; border-radius:50%; background:var(--accent); color:var(--card); font-size:.85rem; flex:none; }
+  p { margin:0 0 8px; }
+  .lead, .note { color:var(--muted); }
+  .note { font-size:.9rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card.off { opacity:.5; pointer-events:none; }
+  button, .pick { font:inherit; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:var(--card); cursor:pointer; display:inline-block; margin:4px 8px 4px 0; }
+  button:disabled { opacity:.45; cursor:default; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  table { width:100%; border-collapse:collapse; font-size:.92rem; margin-top:8px; }
+  td { padding:6px 4px; border-top:1px solid var(--line); vertical-align:top; }
+  td.state { white-space:nowrap; width:1%; }
+  .ok { color:var(--ok); } .ng { color:var(--ng); } .warn { color:var(--warn); }
+  label.check { display:flex; gap:8px; align-items:flex-start; margin-top:10px; }
+  .bar { height:12px; background:var(--bar); border-radius:6px; overflow:hidden; margin:10px 0 6px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
+  ol.log { margin:8px 0 0; padding-left:1.4em; font-size:.92rem; }
+  ol.log li { margin:2px 0; word-break:break-all; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mac版からブラウザ版へ移行</h1>
+  <p class="lead">Mac版の最新の学習記録とExcelを、Googleドライブの「Studiard」フォルダへ移します。ブラウザ版だけで記録した分は消さずに合わせて残します。ドライブにある今のファイルは「バックアップ」フォルダに残します。</p>
+
+  <section class="card" id="step1">
+    <h2><span class="num">1</span>Googleでログイン</h2>
+    <button id="login">Googleでログイン</button>
+    <p id="loginState" class="note"></p>
+  </section>
+
+  <section class="card off" id="step2">
+    <h2><span class="num">2</span>「sakura_test」フォルダを選ぶ</h2>
+    <p class="note">デスクトップの <b>sakura_test</b> フォルダを選んでください。Mac版の学習記録（data/live/state.json）と、本EXCE L の Excel だけを使います。</p>
+    <label class="pick" for="folder">フォルダを選ぶ</label>
+    <input type="file" id="folder" webkitdirectory multiple>
+    <table id="found"></table>
+  </section>
+
+  <section class="card off" id="step3">
+    <h2><span class="num">3</span>内容を確認して移行する</h2>
+    <table id="plan"></table>
+    <button id="start">移行する</button>
+    <ol class="log" id="log"></ol>
+  </section>
+</main>
+<script src="config.js"></script>
+<script src="drive.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="migrate.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+const cfg = window.SAKURA_CONFIG || {};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const log = (html, cls = '') => { const li = document.createElement('li'); li.className = cls; li.innerHTML = html; $('log').appendChild(li); };
+const enable = (id, on) => $(id).classList.toggle('off', !on);
+const EXCELS = Migrate.EXCELS;
+
+let picked = null, driveInfo = null;
+
+(async () => {
+  try { await SakuraDrive.init(cfg.googleClientId); }
+  catch (e) { $('login').disabled = true; $('loginState').innerHTML = `<span class="ng">${esc(e.message)}</span>`; }
+})();
+
+$('login').onclick = async () => {
+  try {
+    await SakuraDrive.signIn(true);
+    const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+    if (!root) throw new Error('ドライブに「' + cfg.driveFolderName + '」フォルダがありません。');
+    const setupFile = await SakuraDrive.find('setup.json', root.id);
+    if (!setupFile) throw new Error('初期設定（setup.json）が見つかりません。');
+    const setup = JSON.parse(await SakuraDrive.readText(setupFile.id));
+    const st = JSON.parse(await SakuraDrive.readText(setup.files['state.json']));
+    driveInfo = { root, setupId: setupFile.id, setup, state: st.format === 'studiard-state' ? st.state : st };
+    $('loginState').innerHTML = '<span class="ok">✓ ログインして、ドライブの記録を読み込みました。</span>';
+    $('login').disabled = true;
+    enable('step2', true);
+    if (picked) preview();
+  } catch (e) { $('loginState').innerHTML = `<span class="ng">${esc(e.message)}</span>`; }
+};
+
+$('folder').onchange = async (ev) => {
+  const found = {};
+  for (const f of ev.target.files) {
+    const p = '/' + (f.webkitRelativePath || f.name).normalize('NFC');
+    const parts = p.split('/');
+    if (p.endsWith('/data/live/state.json')) found.state = f;
+    for (const name of EXCELS) if (parts.at(-1) === name && parts.at(-2)?.startsWith('本EXCE')) found[name] = f;
+  }
+  picked = found;
+  if (found.state) {
+    try { const j = JSON.parse(await found.state.text()); if (j.format !== 'studiard-state') throw 0; picked.mac = j; }
+    catch { picked.mac = null; }
+  }
+  for (const name of EXCELS.slice(0, 2)) {
+    if (found[name]) {
+      const wb = XLSX.read(await found[name].arrayBuffer(), { type: 'array' });
+      picked['ok:' + name] = name === '学習実績.xlsx' ? !!wb.Sheets['学習履歴'] : !!wb.Sheets['史上最強SPI3'];
+    }
+  }
+  preview();
+};
+
+function preview() {
+  if (!picked) return;
+  const rows = [];
+  const mark = (ok) => (ok ? '<span class="ok">✓</span>' : '<span class="ng">ありません</span>');
+  const ex = picked.mac?.exportedAt ? esc(picked.mac.exportedAt.slice(0, 16).replace('T', ' ')) + ' 書き出し' : '';
+  rows.push(`<tr><td>Mac版の学習記録（state.json）<br><span class="note">${ex}</span></td><td class="state">${mark(!!picked.mac)}</td></tr>`);
+  for (const name of EXCELS) rows.push(`<tr><td>${name}${name === 'しおり.xlsx' ? '（任意）' : ''}</td><td class="state">${picked[name] && (name === 'しおり.xlsx' || picked['ok:' + name]) ? '<span class="ok">✓</span>' : name === 'しおり.xlsx' ? '<span class="note">なし</span>' : '<span class="ng">ありません</span>'}</td></tr>`);
+  $('found').innerHTML = rows.join('');
+  const ready = !!picked.mac && picked['ok:学習実績.xlsx'] && picked['ok:学習計画.xlsx'] && !!driveInfo;
+  enable('step3', ready);
+  if (!ready) return;
+  const r = Migrate.plan(picked.mac.state, driveInfo.state, driveInfo.setup.updatedAt);
+  picked.result = r;
+  const list = (items) => items.slice(0, 8).map((a) => `${esc(a.questionId)}（${esc(String(a.at || '').slice(5, 16).replace('T', ' '))}・${esc(a.understanding || '')}）`).join('<br>') + (items.length > 8 ? `<br>ほか ${items.length - 8}件` : '');
+  $('plan').innerHTML = `
+    <tr><td>Mac版の記録</td><td class="state">${picked.mac.state.attempts.length}件</td></tr>
+    <tr><td>ブラウザ版だけの記録（合わせて残す）<br><span class="note">${list(r.browserAttempts) || 'なし'}</span></td><td class="state">${r.browserAttempts.length}件</td></tr>
+    <tr><td>移行後の記録の合計</td><td class="state"><b>${r.state.attempts.length}件</b></td></tr>
+    <tr><td>しおり（Mac版 ${Object.keys(picked.mac.state.bookmarks || {}).length}件 ＋ ブラウザ版で新しく挟んだもの ${Object.keys(r.browserBookmarks).length}件）</td><td class="state">${Object.keys(r.state.bookmarks).length}件</td></tr>
+    <tr><td colspan="2" class="note">学習実績・学習計画・しおりの Excel は Mac版のものに置き換えます。ブラウザ版だけの記録は、移行後にアプリを開くと学習実績.xlsx に自動で書き足されます。</td></tr>`;
+}
+
+
+
+$('start').onclick = async () => {
+  if (!picked?.result) return;
+  if (!confirm('移行を始めます。ドライブの記録とExcelが、Mac版の内容（＋ブラウザ版だけの記録）に置き換わります。よろしいですか？')) return;
+  $('start').disabled = true; $('folder').disabled = true; $('log').innerHTML = '';
+  try {
+    const t = new Date(Date.now() + 9 * 3600000).toISOString();
+    const stamp = t.slice(0, 10).replaceAll('-', '') + '-' + t.slice(11, 16).replace(':', '');
+    const files = Object.fromEntries(EXCELS.filter((n) => picked[n]).map((n) => [n, picked[n]]));
+    log('移行前のファイルをバックアップしています…');
+    const dir = await Migrate.run({ drive: SakuraDrive, setup: driveInfo.setup, setupId: driveInfo.setupId, mergedState: picked.result.state, files, stamp });
+    log(`✓ 移行前のファイルを「バックアップ / ${esc(dir.name)}」に残しました`, 'ok');
+    log(`✓ Excel（${Object.keys(files).map(esc).join('、')}）と学習記録（${picked.result.state.attempts.length}件）を移しました`, 'ok');
+    log('<b>移行が完了しました。</b> <a href="app/">アプリを開く</a>（開くと、ブラウザ版だけの記録が学習実績.xlsx に書き足されます）', 'ok');
+  } catch (e) {
+    log(esc(e.message) + '（もう一度「移行する」を押すとやり直せます）', 'ng');
+    $('start').disabled = false; $('folder').disabled = false;
+  }
+};
+</script>
+</body>
+</html>

@@ -52,8 +52,10 @@ const StudiardServer = (() => {
   // （Drive の version は、中身が同じでもドライブ側の処理で増えることがあるため使わない）
   let stateMd5 = null;
 
+  let stateWrapper = {}; // state.json の外側の情報（誰が保存したか：browser / migration など）
   async function readState() {
     const st = JSON.parse(await readFile('state.json'));
+    stateWrapper = { source: st.source || '', savedAt: st.savedAt || '' };
     if (source.kind === 'drive') stateMd5 = fileMd5['state.json'];
     return st.format === 'studiard-state' ? st.state : st;
   }
@@ -85,6 +87,9 @@ const StudiardServer = (() => {
 
   async function load(src) {
     source = src;
+    // 読み込み直すときは、保存の状態をはじめからにする
+    clearTimeout(flushTimer); clearTimeout(excelTimer);
+    pendingChanges = 0; stopSaving = false; saveError = ''; retryMs = 2000; excelState = 'idle'; excelMessage = '';
     const [qText, st, rb, pb] = await Promise.all([readFile('questions.json'), readState(), readFile('学習実績.xlsx', 'buffer'), readFile('学習計画.xlsx', 'buffer')]);
     original = JSON.parse(qText);
     state = st;
@@ -99,7 +104,8 @@ const StudiardServer = (() => {
     if (source.kind === 'drive') {
       const local = await kv.get('localState');
       if (local?.state && local.pending > 0 && local.setupId === source.setupId) {
-        state = mergeStates(state, local.state);
+        const migratedAt = Date.parse(source.setup.migratedAt || '') || 0;
+        state = recoverInto(state, local.state, local.at < migratedAt);
         buildPlan();
         markDirty(local.pending);
       }
@@ -359,7 +365,26 @@ const StudiardServer = (() => {
     return out;
   }
 
+  // 開き直したとき：ドライブの内容を正として、この端末にだけ残っていた記録を足す
+  function recoverInto(drive, local, afterMigration) {
+    const out = clone(drive);
+    for (const key of ['attempts', 'sessions', 'changes']) {
+      const ids = new Set((out[key] || []).map((x) => x.id));
+      for (const x of local[key] || []) {
+        if (ids.has(x.id)) continue;
+        const y = { ...x };
+        if (afterMigration) delete y.excelRow; // 移行で Excel が置き換わったので、書き足し直す
+        (out[key] ||= []).push(y);
+      }
+    }
+    for (const [k, v] of Object.entries(local.bookmarks || {})) if (!(k in (out.bookmarks ||= {}))) out.bookmarks[k] = v;
+    out.revision = Math.max(drive.revision || 0, local.revision || 0) + 1;
+    return out;
+  }
+
+  let stopSaving = false; // 移行が行われたあとは、古い内容で上書きしない
   async function flush() {
+    if (stopSaving) return;
     if (source.kind === 'local' || flushing || pendingChanges === 0) return;
     flushing = true;
     const sending = pendingChanges;
@@ -368,6 +393,11 @@ const StudiardServer = (() => {
       const m = await SakuraDrive.meta(id);
       if (m.md5Checksum !== stateMd5) {
         const fresh = await readState();
+        if (stateWrapper.source === 'migration') {
+          stopSaving = true;
+          saveError = '移行が行われました。ページを再読み込みしてください（この端末の記録は再読み込み後に合わせて保存します）';
+          return;
+        }
         state = mergeStates(fresh, state);
         buildPlan();
       }
@@ -387,7 +417,7 @@ const StudiardServer = (() => {
       retryMs = Math.min(retryMs * 2, 60000);
     } finally {
       flushing = false;
-      if (pendingChanges > 0 && !saveError) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, 300); }
+      if (pendingChanges > 0 && !saveError && !stopSaving) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, 300); }
       notify();
     }
   }
@@ -935,5 +965,5 @@ const StudiardServer = (() => {
     };
   }
 
-  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, saveNow, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
+  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, recoverInto, saveNow, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
 })();
