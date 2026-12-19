@@ -48,7 +48,15 @@
 
   async function readyWorker() {
     if (!('serviceWorker' in navigator)) throw new Error('このブラウザは対応していません（サービスワーカーが使えません）。');
-    await navigator.serviceWorker.register('sw.js');
+    // 公開版の更新直後などで一時的に読み込めないことがあるので、間をあけて数回やり直す
+    for (let i = 0; ; i++) {
+      try { await navigator.serviceWorker.register('sw.js'); break; }
+      catch (e) {
+        if (i >= 3) throw new Error('アプリの準備（画像を表示する仕組み）を読み込めませんでした。少し待ってから、ページを再読み込みしてください。（' + e.message + '）');
+        gateStatus('読み込みをやり直しています…（' + (i + 1) + '回目）');
+        await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
+      }
+    }
     if (!navigator.serviceWorker.controller) {
       await new Promise((resolve) => navigator.serviceWorker.addEventListener('controllerchange', resolve, { once: true }));
     }
