@@ -21,6 +21,7 @@ function scopeSummary(){const chs=chapterList(),ex=excludedSet(),on=chs.filter(c
 const chapterBaseMaterials=materials
 materials=function(){let html=withScopedQuestions(chapterBaseMaterials);const s=scopeSummary()
 if(s.off)html=html.replace(/(\d+)問を登録 · 見開き対応/,`$1問を登録（${s.chapters}章中${s.off}章・${s.offQuestions}問を外しています） · 見開き対応`)
+html=html.replace('<div class="book-actions">',quickChapters(activeBook)+'<div class="book-actions">')
 for(const m of state.materials)html=html.replace(`<button class="secondary compact" data-edit-book="${esc(m.id)}">編集</button>`,`<button class="secondary compact" data-pick-chapters="${esc(m.id)}">章を選ぶ</button><button class="secondary compact" data-edit-book="${esc(m.id)}">編集</button>`)
 return html}
 
@@ -61,5 +62,16 @@ function openChapterPicker(bookId=activeBook){
 function closeChapterPicker(){document.getElementById('chapter-picker')?.remove()}
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeChapterPicker()})
 
+// ---- 本棚のカード上の簡易切り替え：章をタップで含める／外す。少し待ってからまとめて保存する ----
+let quickOpen=false,quickDraft=null,quickTimer=null
+function quickChapters(bookId){const chs=chapterList(bookId);if(!chs.length)return ''
+const ex=quickDraft||excludedSet(),on=chs.filter(c=>!ex.has(c.name)),q=on.reduce((n,c)=>n+c.total,0)
+return `<details class="quick-chapters" ${quickOpen?'open':''}><summary>含める章 <strong>${on.length} / ${chs.length}章</strong>（${q}問）<span class="muted">タップで切り替え</span></summary><div class="quick-chips">${chs.map(c=>`<button type="button" class="quick-chip ${ex.has(c.name)?'is-off':'is-on'}" data-quick-chapter="${esc(c.name)}" aria-pressed="${!ex.has(c.name)}">${ex.has(c.name)?'－':'✓'} ${esc(c.name)}${c.paper?' '+paperBadge():''}</button>`).join('')}</div><p class="muted quick-status" id="quick-status">${quickDraft?'保存中…':'外した章は、問題数・％・毎日の予定に入りません（記録は残ります）。'}</p></details>`}
+function quickSave(){clearTimeout(quickTimer);quickTimer=setTimeout(async()=>{const draft=quickDraft;if(!draft)return;try{await api('settings',{excludedChapters:[...draft]});quickDraft=null;question=null;grade=null;render()}catch(e){quickDraft=null;toast(e.message);render()}},700)}
+
 const chapterBaseBind=bind
-bind=function(){chapterBaseBind();document.querySelectorAll('[data-pick-chapters]').forEach(b=>b.onclick=()=>{activeBook=b.dataset.pickChapters||activeBook;openChapterPicker(activeBook)})}
+bind=function(){chapterBaseBind();document.querySelectorAll('[data-pick-chapters]').forEach(b=>b.onclick=()=>{activeBook=b.dataset.pickChapters||activeBook;openChapterPicker(activeBook)})
+const box=document.querySelector('.quick-chapters');if(box)box.addEventListener('toggle',()=>{quickOpen=box.open})
+document.querySelectorAll('[data-quick-chapter]').forEach(b=>b.onclick=()=>{const name=b.dataset.quickChapter,draft=new Set(quickDraft||excludedSet()),total=chapterList().length
+if(draft.has(name))draft.delete(name);else{if(draft.size>=total-1){toast('少なくとも1つの章を含めてください。');return}draft.add(name)}
+quickDraft=draft;quickOpen=true;render();quickSave()})}

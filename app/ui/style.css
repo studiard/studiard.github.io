@@ -81,3 +81,12 @@
 #chapter-picker .picker-count{white-space:nowrap;font-variant-numeric:tabular-nums}
 #chapter-picker .picker-count small{display:block;color:var(--muted);text-align:right}
 #chapter-picker .picker-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 18px;border-top:1px solid var(--line);background:var(--soft)}
+.quick-chapters{margin:12px 0 4px;border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:#fff}
+.quick-chapters summary{cursor:pointer;font-size:14px}
+.quick-chapters summary .muted{margin-left:8px;font-size:12px}
+.quick-chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.quick-chip{border-radius:16px;padding:5px 10px;font-size:12px;border:1px solid var(--green);cursor:pointer}
+.quick-chip.is-on{background:var(--soft);color:var(--green)}
+.quick-chip.is-off{background:transparent;color:var(--muted);border-style:dashed;border-color:var(--line);text-decoration:line-through}
+.quick-chip.is-off .paper-badge{text-decoration:none}
+.quick-status{margin:8px 0 0;font-size:12px}
