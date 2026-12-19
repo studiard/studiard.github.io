@@ -171,12 +171,22 @@ const StudiardServer = (() => {
     buildPlan();
   }
 
+  // ---------- ペーパーテスト限定の問題 ----------
+  // 設定は state.json の settings.includePaper に保存する（無いときは「含めない」）。
+  // 「含めない」ときは、学習計画の予定と本全体の問題数から外す。学習計画.xlsx と解答記録はそのまま。
+  const isPaper = (q) => !!q && q.eligibility === 'paper_only';
+  const paperIncluded = () => state?.settings?.includePaper === true;
+  const inScope = (q) => paperIncluded() || !isPaper(q);
+  const activeSchedule = () => (paperIncluded() ? schedule : schedule.filter((x) => !isPaper(questions[x.questionId])));
+
   // book_learning.py refresh_plan() の後半：予定から日ごとの計画を作る（記録した状態・メモは引き継ぐ）
+  // 日の並びは全部の予定から作り（メモが消えないように）、問題数は除外後の予定で数える
   function buildPlan() {
     const old = Object.fromEntries(state.plan.map((p) => [p.day, p]));
     const days = [...new Set(schedule.map((x) => x.day))].sort();
+    const active = activeSchedule();
     state.plan = days.map((day, i) => {
-      const records = schedule.filter((x) => x.day === day);
+      const records = active.filter((x) => x.day === day);
       const o = state.bookPlanV2 ? old[day] || {} : {};
       const fresh = records.filter((x) => x.kind === '初回').length;
       return {
@@ -229,20 +239,22 @@ const StudiardServer = (() => {
     const s = clone(state);
     s.attempts = visibleAttempts();
     const last = latest([...legacy, ...s.attempts]);
+    const scope = original.filter(inScope);
     for (const m of s.materials) {
       if (m.id === 'book-spi3') Object.assign(m, {
-        questionCount: original.length, importStatus: '問題を登録済み',
-        understood: Object.values(last).filter(solved).length, total: original.length,
+        questionCount: scope.length, importStatus: '問題を登録済み',
+        understood: Object.values(last).filter((a) => solved(a) && inScope(questions[a.questionId])).length, total: scope.length,
       });
     }
     const C = window.STUDIARD_CURRICULUM || { lessons: {}, fermi: [] };
     return {
       state: s, sync: computeSync(), legacyCount: legacy.length, externalAttempts: legacy,
-      workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: original.length,
+      workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: scope.length,
+      includePaper: paperIncluded(), paperCount: original.filter(isPaper).length,
       categories: [...new Set(original.map((q) => q.category))].sort(),
       questions: original.map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
       lessons: C.lessons, fermi: C.fermi,
-      schedule, planningWorkbook: 'Googleドライブ / Studiard / 学習計画.xlsx', bookMode: true,
+      schedule: activeSchedule(), planningWorkbook: 'Googleドライブ / Studiard / 学習計画.xlsx', bookMode: true,
     };
   }
 
@@ -624,8 +636,10 @@ const StudiardServer = (() => {
     if (source.kind === 'drive') planBuf = await readFile('学習計画.xlsx', 'buffer');
     const book = readBook(planBuf);
     refreshPlan(book);
-    const result = await replanCompute(schedule, [...legacy, ...visibleAttempts()], today);
-    const summary = replanSummarize(schedule, result);
+    // 除外中のペーパー問題の予定は、計画変更でも動かさない（解かない予定を遅れとして数えない）
+    const active = activeSchedule();
+    const result = await replanCompute(active, [...legacy, ...visibleAttempts()], today);
+    const summary = replanSummarize(active, result);
     if (applySignature === undefined) return { ...result, ...summary };
     if (applySignature !== result.signature || !result.moves.length) throw new Bad('予定が変わりました。もう一度「計画変更」を押して内容を確認してください。');
     const ws = book.Sheets[PLAN_SHEET];
@@ -811,6 +825,14 @@ const StudiardServer = (() => {
 
     if (path === 'sync') { scheduleExcel(0); return [200, publicState()]; }
 
+    if (path === 'settings') {
+      if (typeof b.includePaper !== 'boolean') throw new Bad('設定を確認してください。');
+      return [200, await mutate(b, () => {
+        state.settings = { ...(state.settings || {}), includePaper: b.includePaper };
+        buildPlan();
+      })];
+    }
+
     if (path === 'reload') {
       // server.py /api/reload：ドライブの Excel と問題データを読み直す
       return [200, await withLock(async () => {
@@ -911,12 +933,13 @@ const StudiardServer = (() => {
   }
   // 前の学習日（前日の復習）・今日・次の学習日の予定の画像を取っておく
   function prefetchPlanned() {
-    const days = [...new Set(schedule.map((x) => x.day))].sort();
+    const active = activeSchedule();
+    const days = [...new Set(active.map((x) => x.day))].sort();
     const today = todayJst();
     let idx = days.findIndex((d) => d >= today);
     if (idx < 0) idx = days.length;
     const pick = [days[idx], days[idx - 1], days[idx + 1]].filter(Boolean);
-    for (const day of pick) for (const item of schedule.filter((x) => x.day === day)) if (questions[item.questionId]) enqueue(imagesOf(questions[item.questionId]));
+    for (const day of pick) for (const item of active.filter((x) => x.day === day)) if (questions[item.questionId]) enqueue(imagesOf(questions[item.questionId]));
   }
 
   // 「写真をすべて保存」：まだ端末に無い画像だけを取ってくる

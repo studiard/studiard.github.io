@@ -58,3 +58,11 @@
 .bm-result.is-green{color:#285b45}.bm-result.is-light{color:#507641}.bm-result.is-red{color:#b02f36}
 .bm-actions{margin-top:16px}
 .bm-due{border-color:#e3c76a}
+
+/* ペーパーテスト限定（2026/12/19） */
+.paper-badge{display:inline-block;margin-left:4px;padding:1px 7px;border-radius:10px;background:#f3e4c8;color:#7a4b00;font-size:11px;font-weight:700;vertical-align:middle;white-space:nowrap}
+.paper-note{margin-top:4px}
+.paper-excluded{margin-top:14px}
+.chapter-card.is-excluded{display:block;text-align:left;padding:16px;border:1px dashed var(--line,#d8ded9);border-radius:12px;opacity:.6}
+.chapter-card.is-excluded small{display:block;color:var(--muted)}
+@media (prefers-color-scheme: dark){.paper-badge{background:#4a3a1c;color:#f0c36b}}
