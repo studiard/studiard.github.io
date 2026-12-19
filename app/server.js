@@ -171,13 +171,20 @@ const StudiardServer = (() => {
     buildPlan();
   }
 
-  // ---------- ペーパーテスト限定の問題 ----------
-  // 設定は state.json の settings.includePaper に保存する（無いときは「含めない」）。
-  // 「含めない」ときは、学習計画の予定と本全体の問題数から外す。学習計画.xlsx と解答記録はそのまま。
+  // ---------- 含める章・含めない章 ----------
+  // 外した章は state.json の settings.excludedChapters（{ 本のID: [章の名前…] }）に保存する。
+  // 外した章の問題は、学習計画の予定・本全体の問題数・計画変更から外す。学習計画.xlsx と解答記録はそのまま。
+  // まだ章を選んだことが無いときは、以前の設定（ペーパーテスト限定を含める／含めない。無いときは含めない）から決める。
   const isPaper = (q) => !!q && q.eligibility === 'paper_only';
-  const paperIncluded = () => state?.settings?.includePaper === true;
-  const inScope = (q) => paperIncluded() || !isPaper(q);
-  const activeSchedule = () => (paperIncluded() ? schedule : schedule.filter((x) => !isPaper(questions[x.questionId])));
+  const BOOK = 'book-spi3';
+  const paperChapters = () => [...new Set(original.filter((q) => (q.bookId || BOOK) === BOOK && isPaper(q)).map((q) => q.category))];
+  function excludedChapters() {
+    const saved = state?.settings?.excludedChapters?.[BOOK];
+    if (Array.isArray(saved)) return saved;
+    return state?.settings?.includePaper === true ? [] : paperChapters();
+  }
+  const inScope = (q) => !!q && !((q.bookId || BOOK) === BOOK && excludedChapters().includes(q.category));
+  const activeSchedule = () => { const ex = excludedChapters(); return ex.length ? schedule.filter((x) => inScope(questions[x.questionId])) : schedule; };
 
   // book_learning.py refresh_plan() の後半：予定から日ごとの計画を作る（記録した状態・メモは引き継ぐ）
   // 日の並びは全部の予定から作り（メモが消えないように）、問題数は除外後の予定で数える
@@ -250,7 +257,7 @@ const StudiardServer = (() => {
     return {
       state: s, sync: computeSync(), legacyCount: legacy.length, externalAttempts: legacy,
       workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: scope.length,
-      includePaper: paperIncluded(), paperCount: original.filter(isPaper).length,
+      excludedChapters: excludedChapters(), paperCount: original.filter(isPaper).length,
       categories: [...new Set(original.map((q) => q.category))].sort(),
       questions: original.map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
       lessons: C.lessons, fermi: C.fermi,
@@ -826,9 +833,14 @@ const StudiardServer = (() => {
     if (path === 'sync') { scheduleExcel(0); return [200, publicState()]; }
 
     if (path === 'settings') {
-      if (typeof b.includePaper !== 'boolean') throw new Bad('設定を確認してください。');
+      const list = b.excludedChapters;
+      const cats = new Set(original.filter((q) => (q.bookId || BOOK) === BOOK).map((q) => q.category));
+      if (!Array.isArray(list) || list.some((c) => typeof c !== 'string' || !cats.has(c))) throw new Bad('章の選び方を確認してください。');
+      const ex = [...new Set(list)];
+      if (ex.length >= cats.size) throw new Bad('少なくとも1つの章を選んでください。');
       return [200, await mutate(b, () => {
-        state.settings = { ...(state.settings || {}), includePaper: b.includePaper };
+        const { includePaper, ...rest } = state.settings || {};
+        state.settings = { ...rest, excludedChapters: { ...(rest.excludedChapters || {}), [BOOK]: ex } };
         buildPlan();
       })];
     }
