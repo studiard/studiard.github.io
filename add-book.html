@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studiard 本を追加</title>
+<style>
+  :root { --bg:#f6f7f5; --card:#fff; --text:#1f2a24; --muted:#5d6b63; --accent:#285b45; --ok:#2e7d4f; --ng:#b3261e; --line:#dfe5e1; --bar:#e4ebe7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151a17; --card:#1e2521; --text:#e7ece9; --muted:#9aa8a0; --accent:#6fbf98; --ok:#7fd3a3; --ng:#ff8a80; --line:#2f3934; --bar:#2a332e; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; line-height:1.6; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; } h2 { font-size:1.05rem; margin:0 0 8px; } p { margin:0 0 8px; }
+  .note { color:var(--muted); font-size:.92rem; } .ok { color:var(--ok); } .ng { color:var(--ng); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card.off { opacity:.5; pointer-events:none; }
+  button, .pick { font:inherit; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:var(--card); cursor:pointer; display:inline-block; margin:4px 0; }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  input[type=file]:focus-visible + .pick { outline:3px solid var(--ok); }
+  .bar { height:12px; background:var(--bar); border-radius:6px; overflow:hidden; margin:10px 0 6px; } .bar > div { height:100%; width:0; background:var(--accent); }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>本を追加する</h1>
+  <p class="note">Macで作った本のデータを、自分のGoogleドライブの「Studiard」フォルダに入れます。問題を増やしたときも、同じ手順でもう一度読み込めば更新されます。今ある本の記録・計画・Excelは変わりません。</p>
+  <section class="card"><h2>1. Googleでログイン</h2><button id="login">Googleでログイン</button><p id="loginState" class="note" role="status"></p></section>
+  <section class="card off" id="step2"><h2>2. 本のフォルダを選ぶ</h2>
+    <p class="note">sakura_test →「data」→「books」の中の、追加する本のフォルダを選んでください。</p>
+    <input type="file" id="folder" webkitdirectory multiple><label class="pick" for="folder">フォルダを選ぶ</label>
+    <div id="found" role="status"></div></section>
+  <section class="card off" id="step3"><h2>3. ドライブに入れる</h2><button id="start">始める</button>
+    <div class="bar"><div id="bar"></div></div><p id="progress" class="note" role="status">まだ始めていません。</p></section>
+  <p><a href="app/">← アプリに戻る</a></p>
+</main>
+<script src="config.js"></script>
+<script src="drive.js"></script>
+<script>
+const $ = (id) => document.getElementById(id), cfg = window.SAKURA_CONFIG || {};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const say = (id, text, cls = '') => { $(id).innerHTML = `<span class="${cls}">${esc(text)}</span>`; };
+const JSON_TYPE = 'application/json';
+let picked = null;
+
+SakuraDrive.init(cfg.googleClientId).catch((e) => { $('login').disabled = true; say('loginState', e.message, 'ng'); });
+$('login').onclick = async () => {
+  try { await SakuraDrive.signIn(true); say('loginState', '✓ ログインしました。', 'ok'); $('login').disabled = true; $('step2').classList.remove('off'); }
+  catch (e) { say('loginState', e.message, 'ng'); }
+};
+
+// 選んだフォルダを調べる：本の情報・問題・画像がそろっているか
+async function inspect(files) {
+  const infoFiles = files.filter((f) => f.name === 'book.json');
+  if (infoFiles.length !== 1) throw new Error(infoFiles.length ? '本が2冊以上入っています。1冊分のフォルダを選んでください。' : '本の情報（book.json）が見つかりません。フォルダを確認してください。');
+  const dir = (infoFiles[0].webkitRelativePath || '').replace(/[^/]*$/, '');
+  const inDir = (path) => files.find((f) => (f.webkitRelativePath || f.name) === dir + path);
+  const info = JSON.parse(await infoFiles[0].text());
+  if (info.format !== 'studiard-book' || !info.id || info.id === 'book-spi3' || !info.prefix || !info.file) throw new Error('この本の情報は、読み込める形式ではありません。');
+  const qFile = inDir('questions.json'), cover = inDir('cover.jpg');
+  if (!qFile || !cover) throw new Error('問題データか表紙が見つかりません。');
+  const questions = JSON.parse(await qFile.text());
+  if (questions.length !== info.questionCount || questions.some((q) => q.bookId !== info.id || !q.id.startsWith(info.prefix))) throw new Error('問題データと本の情報が合っていません。');
+  const names = [...new Set(questions.flatMap((q) => [...(q.commonImages || []), ...(q.promptImages || []), q.answerImage]).filter(Boolean).map((u) => u.split('/').pop()))];
+  const byName = new Map(files.filter((f) => (f.webkitRelativePath || '').startsWith(dir + 'assets/')).map((f) => [f.name, f]));
+  const missing = names.filter((n) => !byName.has(n));
+  if (missing.length) throw new Error(`画像が${missing.length}枚足りません（${missing.slice(0, 3).join('、')}）。`);
+  return { info, qFile, cover, images: names.map((n) => byName.get(n)) };
+}
+$('folder').onchange = async (e) => {
+  picked = null; $('step3').classList.add('off');
+  try {
+    picked = await inspect([...e.target.files]);
+    const mb = picked.images.reduce((n, f) => n + f.size, 0) / 1048576;
+    say('found', `✓ ${picked.info.title}：${picked.info.questionCount}問・画像${picked.images.length}枚（${mb.toFixed(0)}MB）`, 'ok');
+    $('step3').classList.remove('off');
+  } catch (err) { say('found', err.message, 'ng'); }
+};
+
+$('start').onclick = async () => {
+  if (!picked) return;
+  $('start').disabled = true; $('folder').disabled = true;
+  const { info, qFile, cover, images } = picked;
+  try {
+    const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+    const setupFile = root && await SakuraDrive.find('setup.json', root.id);
+    if (!setupFile) throw new Error('ドライブに「Studiard」の初期設定が見つかりません。');
+    const before = JSON.parse(await SakuraDrive.readText(setupFile.id)), dirs = before.folders;
+    say('progress', 'ドライブにある画像を確認しています…');
+    const have = new Map((await SakuraDrive.list(dirs.bookAssets)).map((f) => [f.name, f]));
+    const ids = {}, todo = [];
+    for (const f of images) { const old = have.get(f.name); if (old && Number(old.size) === f.size) ids[f.name] = old.id; else todo.push([f, old]); }
+    let done = 0, next = 0, failed = 0;
+    const show = () => { $('bar').style.width = (todo.length ? (100 * done) / todo.length : 100) + '%'; say('progress', `画像：${done} / ${todo.length}枚${failed ? `（失敗${failed}枚）` : ''}`); };
+    show();
+    const cache = 'caches' in window ? await caches.open('studiard-images-v1') : null;
+    const forget = async (table, name) => cache?.delete(new Request(new URL(`app/__img__/${table}/${encodeURIComponent(name)}`, location.href)));
+    await Promise.all(Array.from({ length: 4 }, async () => {
+      while (next < todo.length) {
+        const [f, old] = todo[next++];
+        try {
+          ids[f.name] = (await SakuraDrive.upload({ name: f.name, parentId: dirs.bookAssets, data: f, mimeType: f.type || 'image/jpeg', fileId: old?.id })).id;
+          if (old) await forget('bookAssets', f.name);
+        } catch { failed++; }
+        done++; show();
+      }
+    }));
+    // 全部そろうまでは本を登録しない（途中の状態がアプリに出ないように）
+    if (failed) throw new Error(`${failed}枚を送れませんでした。もう一度「始める」を押すと、残りだけを送ります。`);
+    say('progress', '問題データを送っています…');
+    const coverName = info.cover.split('/').pop();
+    const oldCover = await SakuraDrive.find(coverName, dirs.appAssets), oldQuestions = await SakuraDrive.find(info.file, dirs.root);
+    const coverId = (await SakuraDrive.upload({ name: coverName, parentId: dirs.appAssets, data: cover, mimeType: 'image/jpeg', fileId: oldCover?.id })).id;
+    if (oldCover) await forget('appAssets', coverName);
+    const fileId = (await SakuraDrive.upload({ name: info.file, parentId: dirs.root, data: qFile, mimeType: JSON_TYPE, fileId: oldQuestions?.id })).id;
+    // 目録は直前に読み直し、この本の分だけを足す
+    const setup = JSON.parse(await SakuraDrive.readText(setupFile.id)), { format, id, ...entry } = info;
+    setup.files = { ...setup.files, [info.file]: fileId };
+    setup.appAssets = { ...setup.appAssets, [coverName]: coverId };
+    setup.bookAssets = { ...setup.bookAssets, ...ids };
+    setup.books = { ...(setup.books || {}), [id]: entry };
+    setup.updatedAt = new Date().toISOString();
+    await SakuraDrive.upload({ fileId: setupFile.id, data: JSON.stringify(setup, null, 1), mimeType: JSON_TYPE });
+    $('bar').style.width = '100%';
+    say('progress', `✓ 「${info.title}」を追加しました。アプリを開き直すと、本棚に並びます。`, 'ok');
+  } catch (e) { say('progress', e.message, 'ng'); }
+  finally { $('start').disabled = false; $('folder').disabled = false; }
+};
+</script>
+</body>
+</html>

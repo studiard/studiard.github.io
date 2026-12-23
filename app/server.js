@@ -87,6 +87,12 @@ const StudiardServer = (() => {
 
   async function load(src) {
     source = src;
+    for (const id of Object.keys(extras)) delete extras[id];
+    if (source.kind === 'local' && !source.setup) {
+      // 開発用：books.json があれば、追加した本の一覧として使う
+      const res = await fetch(`${source.base}/books.json`, { cache: 'no-store' }).catch(() => null);
+      source.setup = { files: {}, folders: {}, books: res?.ok ? await res.json() : {} };
+    }
     // 読み込み直すときは、保存の状態をはじめからにする
     clearTimeout(flushTimer); clearTimeout(excelTimer);
     pendingChanges = 0; stopSaving = false; saveError = ''; retryMs = 2000; excelState = 'idle'; excelMessage = '';
@@ -111,6 +117,7 @@ const StudiardServer = (() => {
       }
       scheduleExcel(800);
     }
+    addRegisteredBooks();
     setTimeout(prefetchPlanned, 1500);
   }
 
@@ -215,6 +222,7 @@ const StudiardServer = (() => {
     return defaultSeconds(q);
   }
   function defaultSeconds(q) {
+    if (q.defaultSeconds) return q.defaultSeconds; // 追加した本：本に書かれた1問あたりの時間
     const c = q.category || '', text = q.timingText || '';
     const has = (list, s) => list.some((x) => s.includes(x));
     if (c.includes('性格')) return 5;
@@ -244,24 +252,33 @@ const StudiardServer = (() => {
 
   function publicState() {
     const s = clone(state);
-    s.attempts = visibleAttempts();
-    const last = latest([...legacy, ...s.attempts]);
+    s.attempts = [...visibleAttempts(), ...extraAttempts()];
+    delete s.books;
+    const bookIds = Object.keys(registry()), opened = bookIds.filter((id) => extras[id]);
+    const last = latest([...legacy, ...visibleAttempts()]);
     const scope = original.filter(inScope);
     for (const m of s.materials) {
       if (m.id === 'book-spi3') Object.assign(m, {
         questionCount: scope.length, importStatus: '問題を登録済み',
         understood: Object.values(last).filter((a) => solved(a) && inScope(questions[a.questionId])).length, total: scope.length,
       });
+      else if (registry()[m.id]) {
+        const info = extraInfo(m.id);
+        Object.assign(m, { questionCount: info.questionCount, importStatus: '問題を登録済み' });
+        if (info.loaded) Object.assign(m, { understood: info.stats.green, total: info.questionCount });
+      }
     }
     const C = window.STUDIARD_CURRICULUM || { lessons: {}, fermi: [] };
     return {
       state: s, sync: computeSync(), legacyCount: legacy.length, externalAttempts: legacy,
       workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: scope.length,
-      excludedChapters: excludedChapters(), paperCount: original.filter(isPaper).length,
+      excludedChapters: [...excludedChapters(), ...bookIds.flatMap(excludedOf)],
+      bookInfo: Object.fromEntries(bookIds.map((id) => [id, extraInfo(id)])), bookPlans: Object.fromEntries(opened.map((id) => [id, extraPlanDays(id)])),
+      paperCount: original.filter(isPaper).length,
       categories: [...new Set(original.map((q) => q.category))].sort(),
-      questions: original.map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
+      questions: [...original, ...opened.flatMap((id) => extras[id].list)].map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
       lessons: C.lessons, fermi: C.fermi,
-      schedule: activeSchedule(), planningWorkbook: 'Googleドライブ / Studiard / 学習計画.xlsx', bookMode: true,
+      schedule: [...activeSchedule(), ...opened.flatMap((id) => extraRows(id))], planningWorkbook: 'Googleドライブ / Studiard / 学習計画.xlsx', bookMode: true,
     };
   }
 
@@ -346,6 +363,8 @@ const StudiardServer = (() => {
     }
     if (excelState === 'error') return { state: 'error', message: '✓ 保存済み（Excel：' + excelMessage + '）', at: lastSavedAt };
     if (excelState === 'running') return { state: 'pending', message: '✓ 保存済み・Excelへ反映中…', at: lastSavedAt };
+    const bookError = Object.values(bookExcelErrors)[0];
+    if (bookError) return { state: 'error', message: '✓ 保存済み（' + bookError + '）', at: lastSavedAt };
     return { state: 'synced', message: '✓ 保存済み', at: lastSavedAt };
   }
   function notify() {
@@ -380,6 +399,10 @@ const StudiardServer = (() => {
       chapters: { ...(base.practiceTiming?.chapters || {}), ...(mine.practiceTiming?.chapters || {}) },
       questions: { ...(base.practiceTiming?.questions || {}), ...(mine.practiceTiming?.questions || {}) },
     };
+    if (base.books || mine.books) out.books = { ...(base.books || {}), ...(mine.books || {}) };
+    if (base.reports || mine.reports) out.reports = union(base.reports, mine.reports);
+    const inMine = new Set((mine.materials || []).map((m) => m.id));
+    out.materials = [...(mine.materials || []), ...(base.materials || []).filter((m) => !inMine.has(m.id))];
     out.revision = Math.max(base.revision || 0, mine.revision || 0) + 1;
     return out;
   }
@@ -387,7 +410,8 @@ const StudiardServer = (() => {
   // 開き直したとき：ドライブの内容を正として、この端末にだけ残っていた記録を足す
   function recoverInto(drive, local, afterMigration) {
     const out = clone(drive);
-    for (const key of ['attempts', 'sessions', 'changes']) {
+    for (const key of ['attempts', 'sessions', 'changes', 'reports']) {
+      if (!local[key]) continue;
       const ids = new Set((out[key] || []).map((x) => x.id));
       for (const x of local[key] || []) {
         if (ids.has(x.id)) continue;
@@ -397,6 +421,7 @@ const StudiardServer = (() => {
       }
     }
     for (const [k, v] of Object.entries(local.bookmarks || {})) if (!(k in (out.bookmarks ||= {}))) out.bookmarks[k] = v;
+    for (const [k, v] of Object.entries(local.books || {})) if (!(k in (out.books ||= {}))) out.books[k] = v;
     out.revision = Math.max(drive.revision || 0, local.revision || 0) + 1;
     return out;
   }
@@ -551,10 +576,12 @@ const StudiardServer = (() => {
 
   // しおり.xlsx（bookmarks.py export）：しおりを変えるたびに書き出す閲覧用ファイル
   async function exportBookmarks() {
+    // 開いていない本のしおりも、章やページを書き出せるように読み込んでおく
+    for (const id of new Set(Object.keys(state.bookmarks || {}).map(extraIdOf).filter(Boolean))) if (!extras[id]) await withLock(() => openExtra(id)).catch(() => {});
     const lastBy = {};
     for (const a of [...legacy, ...state.attempts.filter((a) => !a.excelRow)].sort((x, y) => (String(x.at ?? '') < String(y.at ?? '') ? -1 : String(x.at ?? '') > String(y.at ?? '') ? 1 : 0))) lastBy[a.questionId] = a;
     const rows = Object.entries(state.bookmarks || {}).map(([qid, b]) => {
-      const q = questions[qid] || {}, a = lastBy[qid];
+      const q = Q(qid) || {}, a = lastBy[qid];
       return [qid, q.groupId ?? '', String(q.number || ''), q.category ?? '', q.page ?? '', String(b.at ?? '').slice(0, 10), b.note ?? '',
         a ? a.understanding ?? '' : '未着手', a ? String(a.at ?? '').slice(0, 16).replace('T', ' ') : ''];
     });
@@ -564,10 +591,7 @@ const StudiardServer = (() => {
     if (source.kind === 'local') { lastExcel = bytes; return; }
     const id = source.setup.files['しおり.xlsx'];
     const res = await SakuraDrive.upload({ name: 'しおり.xlsx', parentId: source.setup.folders.root, fileId: id, data: new Blob([bytes]), mimeType: StudiardExcel.XLSX_MIME });
-    if (!id) {
-      source.setup.files['しおり.xlsx'] = res.id;
-      await SakuraDrive.upload({ fileId: source.setupId, data: JSON.stringify(source.setup, null, 1), mimeType: 'application/json' });
-    }
+    if (!id) await saveSetup((s) => { s.files['しおり.xlsx'] = res.id; });
   }
 
   // ---------- 計画変更（replan.py） ----------
@@ -677,7 +701,200 @@ const StudiardServer = (() => {
     return { ...result, ...summary };
   }
 
+  // ---------- 追加した本（SPI 以外） ----------
+  // ・本の一覧は setup.json の books（{ 本のID: { title, shortTitle, file, cover, prefix, questionCount, chapters, plan } }）。
+  // ・問題は本ごとのファイル（book-〇〇.json）にあり、その本を開いたときだけ読み込む。
+  // ・予定と日ごとのメモは state.books[本のID]（{ schedule, days, reviewFrozen }）に分けて保存する。SPI の予定・Excel には触らない。
+  // ・解答記録は state.attempts に一緒に入る（問題IDの頭文字 prefix で、どの本の記録か分かる）。
+  const extras = {}; // 読み込んだ本：id → { list, byId }
+  const registry = () => source?.setup?.books || {};
+  const extraIdOf = (qid) => Object.keys(registry()).find((id) => String(qid).startsWith(registry()[id].prefix)) || null;
+  const Q = (id) => questions[id] || extras[extraIdOf(id)]?.byId[id];
+  const bookState = (id) => { state.books ||= {}; const s = (state.books[id] ||= {}); s.schedule ||= []; s.days ||= {}; return s; };
+  const excludedOf = (id) => { const x = state?.settings?.excludedChapters?.[id]; return Array.isArray(x) ? x : []; };
+  const extraAttempts = (id) => state.attempts.filter((a) => (id ? String(a.questionId).startsWith(registry()[id].prefix) : extraIdOf(a.questionId) in extras));
+  const dayRange = (a, b) => { const out = []; for (let d = a; d <= b; d = addDays(d, 1)) out.push(d); return out; };
+  const maxDay = (a, b) => (a > b ? a : b);
+  // 順番を保ったまま、日ごとの数がなるべく同じになるように割り振る
+  const spread = (items, days) => items.map((x, i) => [x, days[Math.floor((i * days.length) / items.length)]]);
+  const rowDone = (r, attempts) => attempts.some((a) => a.planId === r.id || (a.questionId === r.q && attemptDay(a.at) === r.d));
+
+  function extraChapterOf(id) {
+    const map = {};
+    for (const c of registry()[id].chapters || []) map[c.name] = c.total;
+    return map;
+  }
+
+  // 予定を作る：まだ予定に無い問題があれば、終わっていない問題と合わせて、残りの日に割り振り直す。
+  // 最後の復習期間に入ったら、その時点で間違えている問題を復習の予定として固定する。変わったら true。
+  function ensureExtraPlan(id) {
+    const plan = registry()[id].plan;
+    if (!plan || !extras[id]) return false;
+    const s = bookState(id), today = todayJst(), attempts = extraAttempts(id);
+    let changed = false;
+    const have = new Set(s.schedule.filter((r) => r.k === '初回').map((r) => r.q));
+    const rank = (q) => (q.kind === '模擬テスト' ? 1 : 0);
+    const missing = extras[id].list.filter((q) => !have.has(q.id));
+    if (missing.length) {
+      const from = maxDay(plan.start, today);
+      const keep = s.schedule.filter((r) => r.k !== '初回' || r.d < from || rowDone(r, attempts));
+      const kept = new Set(keep.filter((r) => r.k === '初回').map((r) => r.q));
+      const rest = extras[id].list.filter((q) => !kept.has(q.id)).map((q, i) => [q, i]).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map((x) => x[0].id);
+      const last = from <= plan.newEnd ? plan.newEnd : maxDay(from, plan.reviewEnd);
+      s.schedule = [...keep, ...spread(rest, dayRange(from, last)).map(([q, d]) => ({ id: `${q}-P1`, q, d, k: '初回' }))];
+      changed = true;
+    }
+    const reviewStart = addDays(plan.newEnd, 1);
+    if (!s.reviewFrozen && today >= reviewStart && today <= plan.reviewEnd) {
+      s.schedule.push(...spread(wrongQuestions(id), dayRange(today, plan.reviewEnd)).map(([q, d]) => ({ id: `${q}-R1`, q, d, k: '復習' })));
+      s.reviewFrozen = today;
+      changed = true;
+    }
+    return changed;
+  }
+  function wrongQuestions(id) {
+    const last = latest(extraAttempts(id));
+    return extras[id].list.filter((q) => last[q.id] && !solved(last[q.id])).map((q) => q.id);
+  }
+  // 復習期間が始まるまでは、今の時点で間違えている問題を「仮の復習予定」として見せる（保存はしない）
+  function previewReview(id) {
+    const plan = registry()[id].plan, s = bookState(id);
+    if (!plan || s.reviewFrozen || !extras[id] || todayJst() > plan.newEnd) return [];
+    return spread(wrongQuestions(id), dayRange(addDays(plan.newEnd, 1), plan.reviewEnd)).map(([q, d]) => ({ id: `${q}-R1`, q, d, k: '復習' }));
+  }
+  const fullRow = (r) => ({ id: r.id, questionId: r.q, category: Q(r.q)?.category || '', kind: r.k, day: r.d, target: '', deadline: r.d, origDay: r.o && r.o !== r.d ? r.o : '' });
+  const extraInScope = (id) => (r) => !excludedOf(id).includes(Q(r.q)?.category);
+  const extraRows = (id, preview = true) => (extras[id] ? [...bookState(id).schedule, ...(preview ? previewReview(id) : [])].filter((r) => r.q in extras[id].byId && extraInScope(id)(r)).map(fullRow) : []);
+  function extraPlanDays(id) {
+    const rows = extraRows(id), s = bookState(id);
+    return [...new Set(rows.map((r) => r.day))].sort().map((day, i) => {
+      const list = rows.filter((r) => r.day === day), fresh = list.filter((r) => r.kind === '初回').length, o = s.days[day] || {};
+      return {
+        day, i, week: Math.floor(i / 7), title: `新規${fresh}問・復習${list.length - fresh}問`, detail: '学習計画に基づく予定', minutes: 0,
+        actualMinutes: o.actualMinutes ?? 0, status: o.status ?? '未着手', note: o.note ?? '', reviewCategory: '', reviewMinutes: 0,
+      };
+    });
+  }
+  // 本棚に出す数（本を開いていなくても、保存してある記録と予定から数える）
+  function extraInfo(id) {
+    const m = registry()[id], ex = excludedOf(id), today = todayJst(), attempts = extraAttempts(id);
+    const chapters = extraChapterOf(id), total = Object.entries(chapters).reduce((n, [name, c]) => n + (ex.includes(name) ? 0 : c), 0);
+    const last = Object.values(latest(attempts)).filter((a) => !ex.includes(a.category));
+    const light = last.filter((a) => ['時間があれば解けた', '時間はかかったが解けた'].includes(a.understanding)).length;
+    const green = last.filter(solved).length, red = last.length - green, pc = (n) => (total ? (100 * n) / total : 0);
+    const rows = bookState(id).schedule, days = rows.map((r) => r.d).sort(), todays = rows.filter((r) => r.d === today);
+    return {
+      loaded: !!extras[id], plan: m.plan || null,
+      chapters: Object.entries(chapters).map(([name, count]) => ({ name, total: count, started: Object.values(latest(attempts)).filter((a) => a.category === name).length })),
+      questionCount: total, prefix: m.prefix, shortTitle: m.shortTitle || m.title,
+      stats: { total, started: last.length, green, lightGreen: light, darkGreen: green - light, red, percent: pc(last.length), greenPercent: pc(green), darkGreenPercent: pc(green - light), lightGreenPercent: pc(light), redPercent: pc(red) },
+      first: days[0] || m.plan?.start || '', last: m.plan ? maxDay(m.plan.reviewEnd, days.at(-1) || '') : days.at(-1) || '',
+      today: todays.length, todayLeft: todays.filter((r) => !rowDone(r, attempts)).length,
+      bookmarks: Object.keys(state.bookmarks || {}).filter((q) => String(q).startsWith(m.prefix)).length,
+    };
+  }
+
+  async function openExtra(id) {
+    const m = registry()[id];
+    if (!m) throw new Bad('この本はまだ登録されていません。');
+    if (!extras[id]) {
+      const book = JSON.parse(await readFile(m.file));
+      const list = Array.isArray(book) ? book : book.questions;
+      for (const q of list) q.targetSeconds = targetSeconds(q, state.practiceTiming);
+      extras[id] = { list, byId: Object.fromEntries(list.map((q) => [q.id, q])) };
+      if (bookState(id).exported !== extraAttempts(id).length) scheduleBookExcel(id, 3000);
+    }
+    if (ensureExtraPlan(id)) markDirty();
+    prefetchBook(id);
+  }
+  function prefetchBook(id) {
+    const today = todayJst(), days = [...new Set(extraRows(id).map((r) => r.day))].sort().filter((d) => d >= today).slice(0, 2);
+    for (const r of extraRows(id)) if (days.includes(r.day)) enqueue(imagesOf(Q(r.questionId)));
+  }
+
+  // 本棚に、登録済みの本を並べる（setup.json にあって、まだ本棚に無い本だけ足す）
+  function addRegisteredBooks() {
+    let added = 0;
+    for (const [id, m] of Object.entries(registry())) {
+      const old = state.materials.find((x) => x.id === id);
+      if (!old) { state.materials.push({ id, title: m.title, cover: m.cover || '' }); added++; }
+      else if (!old.cover && m.cover) { old.cover = m.cover; added++; }
+    }
+    if (added) markDirty();
+  }
+
+  // setup.json は、最新の内容を読み直してから必要なところだけ変えて保存する（ほかの画面での変更を消さない）
+  async function saveSetup(change) {
+    const fresh = JSON.parse(await SakuraDrive.readText(source.setupId));
+    change(fresh);
+    await SakuraDrive.upload({ fileId: source.setupId, data: JSON.stringify(fresh, null, 1), mimeType: 'application/json' });
+    source.setup = fresh;
+    await kv.set('setup', fresh);
+  }
+
+  // 学習実績_〇〇.xlsx：追加した本の記録。変わるたびに作り直す閲覧用のファイル
+  const bookTimers = {}, bookExcelErrors = {};
+  function scheduleBookExcel(id, ms = 4000) {
+    clearTimeout(bookTimers[id]);
+    bookTimers[id] = setTimeout(() => exportBook(id), ms);
+  }
+  async function buildBookExcel(id) {
+    const { list, byId } = extras[id], attempts = extraAttempts(id).filter((a) => a.questionId in byId).sort((a, b) => (a.at < b.at ? -1 : 1));
+    const last = latest(attempts), at = (a) => String(a?.at || '').slice(0, 16).replace('T', ' ');
+    const chapters = [...new Set(list.map((q) => q.category))], ex = excludedOf(id);
+    const pct = (n, t) => (t ? Math.round((1000 * n) / t) / 10 : 0);
+    const summary = chapters.map((c) => {
+      const qs = list.filter((q) => q.category === c), st = qs.filter((q) => last[q.id]), ok = st.filter((q) => solved(last[q.id]));
+      return [c, qs.length, st.length, pct(st.length, qs.length), ok.length, st.length - ok.length, ex.includes(c) ? '外している' : '含める'];
+    });
+    const t = (k) => summary.reduce((n, r) => n + r[k], 0);
+    summary.push(['合計', t(1), t(2), pct(t(2), t(1)), t(4), t(5), '']);
+    return StudiardExcel.buildWorkbook([
+      { name: '全体', header: ['章', '問題数', '着手', '着手率(%)', '解けた', '間違えた', '章の選択'], widths: [30, 10, 10, 12, 10, 10, 14], rows: summary },
+      { name: '問題ごと', header: ['問題ID', '章', '種類', '番号', 'ページ', '状態', '最新の結果', '最終学習日時', '回数', 'メモ'], widths: [20, 26, 12, 8, 8, 10, 24, 18, 8, 40],
+        rows: list.map((q) => { const a = last[q.id]; return [q.id, q.category, q.kind, String(q.number || ''), q.page, a ? '着手' : '未着手', a?.understanding || '', at(a), attempts.filter((x) => x.questionId === q.id).length, a?.note || '']; }) },
+      { name: '学習履歴', header: ['番号', '学習日時', '問題ID', '章', '回答結果', '解答時間(秒)', 'メモ', '計画ID'], widths: [8, 18, 20, 26, 24, 14, 40, 22],
+        rows: attempts.map((a, i) => [i + 1, at(a), a.questionId, a.category, a.understanding, Math.round(a.seconds || 0), a.note || '', a.planId || '']) },
+      { name: '学習計画', header: ['日付', '問題ID', '章', '区分', '状態', '元の日付'], widths: [12, 20, 26, 10, 10, 12],
+        rows: extraRows(id).sort((a, b) => (a.day < b.day ? -1 : a.day > b.day ? 1 : 0)).map((r) => [r.day, r.questionId, r.category, r.kind, rowDone({ id: r.id, q: r.questionId, d: r.day }, attempts) ? '完了' : '', r.origDay]) },
+    ]);
+  }
+  async function exportBook(id) {
+    if (!extras[id]) return;
+    const name = `学習実績_${registry()[id].shortTitle || registry()[id].title}.xlsx`, count = extraAttempts(id).length;
+    try {
+      const bytes = await buildBookExcel(id);
+      if (source.kind === 'local') { lastExcel = bytes; return; }
+      const fileId = source.setup.files[name];
+      const res = await SakuraDrive.upload({ name, parentId: source.setup.folders.root, fileId, data: new Blob([bytes]), mimeType: StudiardExcel.XLSX_MIME });
+      if (!fileId) await saveSetup((s) => { s.files[name] = res.id; });
+      delete bookExcelErrors[id];
+      if (bookState(id).exported !== count) { bookState(id).exported = count; markDirty(); }
+    } catch (e) {
+      bookExcelErrors[id] = `${name} に反映できませんでした（${e.message}）`;
+      scheduleBookExcel(id, 60000);
+    }
+    notify();
+  }
+
+  // 計画変更（SPI と同じルール）。予定は state.books に保存する
+  async function replanExtra(id, applySignature, today = todayJst()) {
+    await openExtra(id);
+    const rows = extraRows(id, false);
+    const result = await replanCompute(rows, extraAttempts(id), today), summary = replanSummarize(rows, result);
+    if (applySignature === undefined) return { ...result, ...summary };
+    if (applySignature !== result.signature || !result.moves.length) throw new Bad('予定が変わりました。もう一度「計画変更」を押して内容を確認してください。');
+    const moves = new Map(result.moves.map((m) => [m.id, m]));
+    for (const r of bookState(id).schedule) { const m = moves.get(r.id); if (m) { r.o ||= r.d; r.d = m.after; } }
+    scheduleBookExcel(id);
+    return { ...result, ...summary };
+  }
+  const extraParam = (b) => { const id = b?.bookId; if (!id || id === BOOK) return null; if (!registry()[id]) throw new Bad('この本はまだ登録されていません。'); return id; };
+
   const pending = new Map(); // 採点したが、まだ結果（理解度）を選んでいない回答
+
+  const hasPlan = (planId, qid) => schedule.some((p) => p.id === planId && p.questionId === qid) || Object.keys(extras).some((id) => extraRows(id).some((p) => p.id === planId && p.questionId === qid));
+  const touched = (qid) => { const id = extraIdOf(qid); if (id && extras[id]) scheduleBookExcel(id); };
 
   // ---------- /api/... の受け付け ----------
   async function handle(method, path, b) {
@@ -685,9 +902,13 @@ const StudiardServer = (() => {
       if (path === 'state') return [200, publicState()];
       if (path === 'sync-status') return [200, computeSync()];
       if (path === 'backup') return [200, { version: 1, state }];
+      const open = path.match(/^book\/(.+)$/);
+      if (open) { await withLock(() => openExtra(decodeURIComponent(open[1]))); return [200, publicState()]; }
       const m = path.match(/^(question|view)\/(.+)$/);
       if (m) {
-        const q = questions[decodeURIComponent(m[2])];
+        const qid = decodeURIComponent(m[2]), home = questions[qid] ? null : extraIdOf(qid);
+        if (home && !extras[home]) await withLock(() => openExtra(home));
+        const q = Q(qid);
         if (!q) return [404, { error: '問題が見つかりません' }];
         prefetchAround(q);
         if (m[1] === 'view') return [200, q];
@@ -701,7 +922,7 @@ const StudiardServer = (() => {
     if (path === 'timing') {
       const scope = b.scope, k = b.key, value = b.seconds ?? null;
       if (!['chapters', 'questions'].includes(scope)) throw new Bad('設定対象を確認してください。');
-      const valid = scope === 'questions' ? k in questions : original.some((q) => q.category === k);
+      const valid = scope === 'questions' ? !!Q(k) : original.some((q) => q.category === k) || Object.values(extras).some((x) => x.list.some((q) => q.category === k));
       if (!valid) throw new Bad('設定対象が見つかりません。');
       if (value !== null && (!Number.isInteger(value) || value < 1 || value > 3600)) throw new Bad('目標時間は1〜3600秒で入力してください。');
       return [200, await mutate(b, () => {
@@ -712,7 +933,7 @@ const StudiardServer = (() => {
     }
 
     if (path === 'grade') {
-      const q = questions[key(b, 'questionId')];
+      const q = Q(key(b, 'questionId'));
       if (!q) throw new Bad(`'${b.questionId}'`);
       const answer = clean(b.answer ?? ''), unknown = !!b.unknown, token = uuid();
       if (!unknown && !answer) throw new Bad('回答を入力してください。');
@@ -734,10 +955,11 @@ const StudiardServer = (() => {
         if (entry.correct === true) {
           const pub = await mutate(b, () => {
             const plan = clean(b.planId ?? '', 200);
-            if (plan && !schedule.some((p) => p.id === plan && p.questionId === q.id)) throw new Bad('問題と学習予定を確認してください。');
+            if (plan && !hasPlan(plan, q.id)) throw new Bad('問題と学習予定を確認してください。');
             Object.assign(entry, { id: uuid(), token, understanding: correctLabel(elapsed, target), mistake: '', note: '', at: now(), planId: plan });
             state.attempts.push(entry);
           });
+          touched(q.id);
           Object.assign(result, { saved: true, understanding: entry.understanding }, pub);
         } else remember(token, entry);
         return [200, result];
@@ -764,9 +986,10 @@ const StudiardServer = (() => {
         }
         if (a.correct && a.timed) u = correctLabel(a.elapsedMs, a.targetSeconds);
         if (!(a.correct ? CORRECT_LABELS : INCORRECT_LABELS).includes(u)) throw new Bad('正誤に合う回答結果を選んでください。');
-        if (b.planId && !schedule.some((p) => p.id === b.planId && p.questionId === a.questionId)) throw new Bad('問題と学習予定の対応を確認してください。');
+        if (b.planId && !hasPlan(b.planId, a.questionId)) throw new Bad('問題と学習予定の対応を確認してください。');
         Object.assign(a, { id: uuid(), token, understanding: u, mistake: a.correct ? '' : u, note: clean('note' in b ? b.note : ''), at: now(), planId: clean(b.planId ?? '', 200) });
         state.attempts.push(a);
+        touched(a.questionId);
       });
       pending.delete(token);
       return [200, result];
@@ -774,7 +997,7 @@ const StudiardServer = (() => {
 
     if (path === 'bookmark') {
       const ids = b.questionIds || [];
-      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some((i) => !(i in questions))) throw new Bad('しおりの問題を確認してください。');
+      if (!Array.isArray(ids) || !ids.length || ids.length > 50 || ids.some((i) => !Q(i))) throw new Bad('しおりの問題を確認してください。');
       let note = b.note ?? null;
       const on = b.on === undefined ? true : !!b.on;
       if (note !== null) note = clean(note, 500);
@@ -790,8 +1013,9 @@ const StudiardServer = (() => {
     }
 
     if (path === 'day') {
+      const extra = extraParam(b);
       return [200, await mutate(b, () => {
-        const p = state.plan.find((p) => p.day === b.day);
+        const p = extra ? extraPlanDays(extra).some((x) => x.day === b.day) && (bookState(extra).days[b.day] ||= {}) : state.plan.find((p) => p.day === b.day);
         if (!p) throw new Bad('');
         const minutes = pyInt(b.actualMinutes ?? 0);
         if (minutes < 0 || minutes > 1440 || !['未着手', '学習中', '完了', '見送り'].includes(b.status)) throw new Bad('学習時間・状態を確認してください。');
@@ -833,12 +1057,17 @@ const StudiardServer = (() => {
     if (path === 'sync') { scheduleExcel(0); return [200, publicState()]; }
 
     if (path === 'settings') {
-      const list = b.excludedChapters;
-      const cats = new Set(original.filter((q) => (q.bookId || BOOK) === BOOK).map((q) => q.category));
+      const list = b.excludedChapters, extra = extraParam(b);
+      const cats = new Set(extra ? Object.keys(extraChapterOf(extra)) : original.filter((q) => (q.bookId || BOOK) === BOOK).map((q) => q.category));
       if (!Array.isArray(list) || list.some((c) => typeof c !== 'string' || !cats.has(c))) throw new Bad('章の選び方を確認してください。');
       const ex = [...new Set(list)];
       if (ex.length >= cats.size) throw new Bad('少なくとも1つの章を選んでください。');
       return [200, await mutate(b, () => {
+        if (extra) {
+          state.settings = { ...(state.settings || {}), excludedChapters: { ...(state.settings?.excludedChapters || {}), [extra]: ex } };
+          if (extras[extra]) scheduleBookExcel(extra);
+          return;
+        }
         const { includePaper, ...rest } = state.settings || {};
         state.settings = { ...rest, excludedChapters: { ...(rest.excludedChapters || {}), [BOOK]: ex } };
         buildPlan();
@@ -852,6 +1081,7 @@ const StudiardServer = (() => {
         questions = Object.fromEntries(original.map((q) => [q.id, q]));
         for (const q of original) q.targetSeconds = targetSeconds(q, state.practiceTiming);
         await loadExcel();
+        for (const id of Object.keys(extras)) { delete extras[id]; await openExtra(id); }
         state.revision += 1;
         markDirty();
         scheduleExcel(300);
@@ -859,10 +1089,22 @@ const StudiardServer = (() => {
       })];
     }
 
-    if (path === 'replan-preview') return [200, await withLock(() => replan())];
+    // 「この問題を報告」：答えや画像がおかしい問題を控えておく
+    if (path === 'report') {
+      return [200, await mutate(b, () => {
+        state.reports ||= [];
+        if (b.remove) { state.reports = state.reports.filter((r) => r.id !== b.remove); return; }
+        const q = Q(key(b, 'questionId'));
+        if (!q) throw new Bad('問題が見つかりません。');
+        state.reports.push({ id: uuid(), questionId: q.id, at: now(), note: clean(b.note ?? '', 500) });
+      })];
+    }
+
+    if (path === 'replan-preview') { const extra = extraParam(b); return [200, await withLock(() => (extra ? replanExtra(extra) : replan()))]; }
     if (path === 'replan-apply') {
       return [200, await withLock(async () => {
-        const result = await replan(clean(b.signature ?? '', 100));
+        const extra = extraParam(b), sig = clean(b.signature ?? '', 100);
+        const result = await (extra ? replanExtra(extra, sig) : replan(sig));
         state.revision += 1;
         markDirty();
         return { ...publicState(), replan: result };
@@ -899,9 +1141,7 @@ const StudiardServer = (() => {
       const jpg = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.85));
       const name = uuid() + '.jpg';
       const res = await SakuraDrive.upload({ name, parentId: source.setup.folders.appAssets, data: jpg, mimeType: 'image/jpeg' });
-      source.setup.appAssets[name] = res.id;
-      await SakuraDrive.upload({ fileId: source.setupId, data: JSON.stringify(source.setup, null, 1), mimeType: 'application/json' });
-      await StudiardKV.set('setup', source.setup);
+      await saveSetup((s) => { s.appAssets[name] = res.id; });
       cover = '/assets/' + name;
     }
     const row = { ...old, id: mid, title, cover };
@@ -940,8 +1180,8 @@ const StudiardServer = (() => {
   // 開いた問題の画像（解答も含む）と、その後の数問ぶんを先に取っておく
   function prefetchAround(q) {
     enqueue(imagesOf(q), true);
-    const i = original.indexOf(q);
-    for (const next of original.slice(i + 1, i + 4)) enqueue(imagesOf(next));
+    const list = original.includes(q) ? original : extras[extraIdOf(q.id)]?.list || [], i = list.indexOf(q);
+    for (const next of list.slice(i + 1, i + 4)) enqueue(imagesOf(next));
   }
   // 前の学習日（前日の復習）・今日・次の学習日の予定の画像を取っておく
   function prefetchPlanned() {
@@ -1000,5 +1240,5 @@ const StudiardServer = (() => {
     };
   }
 
-  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, recoverInto, saveNow, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
+  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, recoverInto, saveNow, openExtra, ensureExtraPlan, extraRows, replanExtra, exportBook, bookState, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
 })();

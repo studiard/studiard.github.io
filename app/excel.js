@@ -257,5 +257,26 @@ const StudiardExcel = (() => {
     return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', mimeType: XLSX_MIME });
   }
 
-  return { patchTracking, patchPlan, buildBookmarks, XLSX_MIME };
+  // 追加した本の学習実績など：複数シートの .xlsx を新しく作る（閲覧用）。sheets: [{ name, header, widths, rows }]
+  async function buildWorkbook(sheets) {
+    const cell = (r, c, v, s) => {
+      const ref = colName(c) + r, st = s ? ` s="${s}"` : '';
+      if (v === null || v === undefined || v === '') return '';
+      if (typeof v === 'number') return `<c r="${ref}"${st} t="n"><v>${v}</v></c>`;
+      return `<c r="${ref}"${st} t="inlineStr"><is><t xml:space="preserve">${xmlEsc(v)}</t></is></c>`;
+    };
+    const zip = new JSZip(), n = sheets.map((_, i) => i + 1);
+    sheets.forEach((sh, i) => {
+      const lines = [`<row r="1">${sh.header.map((h, c) => cell(1, c, h, 1)).join('')}</row>`, ...sh.rows.map((row, k) => `<row r="${k + 2}">${row.map((v, c) => cell(k + 2, c, v)).join('')}</row>`)];
+      zip.file(`xl/worksheets/sheet${i + 1}.xml`, `${DECL}<worksheet xmlns="${MAIN}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${sh.widths.map((w, c) => `<col min="${c + 1}" max="${c + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${lines.join('')}</sheetData></worksheet>`, NOFOLDERS);
+    });
+    zip.file('xl/styles.xml', `${DECL}<styleSheet xmlns="${MAIN}"><fonts count="2"><font><sz val="11"/><name val="Calibri"/><family val="2"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/><family val="2"/></font></fonts><fills count="3"><fill><patternFill/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF285B45"/><bgColor rgb="FF285B45"/></patternFill></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="2"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" applyFont="1" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`, NOFOLDERS);
+    zip.file('[Content_Types].xml', `${DECL}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${n.map((i) => `<Override PartName="/xl/worksheets/sheet${i}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`, NOFOLDERS);
+    zip.file('_rels/.rels', `${DECL}<Relationships xmlns="${PKG}"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`, NOFOLDERS);
+    zip.file('xl/workbook.xml', `${DECL}<workbook xmlns="${MAIN}" xmlns:r="${REL}"><sheets>${sheets.map((sh, i) => `<sheet name="${xmlEsc(sh.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`, NOFOLDERS);
+    zip.file('xl/_rels/workbook.xml.rels', `${DECL}<Relationships xmlns="${PKG}">${n.map((i) => `<Relationship Id="rId${i}" Type="${REL}/worksheet" Target="worksheets/sheet${i}.xml"/>`).join('')}<Relationship Id="rId${n.length + 1}" Type="${REL}/styles" Target="styles.xml"/></Relationships>`, NOFOLDERS);
+    return zip.generateAsync({ type: 'arraybuffer', compression: 'DEFLATE', mimeType: XLSX_MIME });
+  }
+
+  return { patchTracking, patchPlan, buildBookmarks, buildWorkbook, XLSX_MIME };
 })();

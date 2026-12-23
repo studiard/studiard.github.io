@@ -194,6 +194,12 @@ $('start').onclick = async () => {
 
     const prevSetup = rootFiles.get('setup.json');
     const setup = { format: 'studiard-setup', version: 1, folders: { root: root.id, bookAssets: dirs.bookAssets.id, appAssets: dirs.appAssets.id }, files: {}, appAssets: {}, bookAssets: {} };
+    // あとから追加した本や、アプリが作ったファイルの登録は残す
+    if (prevSetup) {
+      const old = JSON.parse(await SakuraDrive.readText(prevSetup.id));
+      for (const k of ['files', 'appAssets', 'bookAssets']) setup[k] = { ...(old[k] || {}) };
+      if (old.books) setup.books = old.books;
+    }
 
     // 1) 1つずつのファイル
     let backupDir = null;
