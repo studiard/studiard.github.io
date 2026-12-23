@@ -715,8 +715,18 @@ const StudiardServer = (() => {
   const extraAttempts = (id) => state.attempts.filter((a) => (id ? String(a.questionId).startsWith(registry()[id].prefix) : extraIdOf(a.questionId) in extras));
   const dayRange = (a, b) => { const out = []; for (let d = a; d <= b; d = addDays(d, 1)) out.push(d); return out; };
   const maxDay = (a, b) => (a > b ? a : b);
-  // 順番を保ったまま、日ごとの数がなるべく同じになるように割り振る
-  const spread = (items, days) => items.map((x, i) => [x, days[Math.floor((i * days.length) / items.length)]]);
+  // 順番を保ったまま、日ごとの数がなるべく同じになるように割り振る。
+  // 同じ文章の設問（groupId が同じで続いているもの）は、ひとまとまりにして同じ日に入れる。
+  const spread = (items, days) => {
+    const group = (i) => Q(items[i])?.groupId, out = [];
+    for (let i = 0, end; i < items.length; i = end) {
+      end = i + 1;
+      while (end < items.length && group(i) && group(end) === group(i)) end++;
+      const day = days[Math.floor((((i + end - 1) / 2) * days.length) / items.length)];
+      for (let k = i; k < end; k++) out.push([items[k], day]);
+    }
+    return out;
+  };
   const rowDone = (r, attempts) => attempts.some((a) => a.planId === r.id || (a.questionId === r.q && attemptDay(a.at) === r.d));
 
   function extraChapterOf(id) {
