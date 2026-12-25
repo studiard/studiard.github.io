@@ -5,7 +5,6 @@
 // ・アドレス：#home ／ #settings ／ #book/<本のID>/<calendar|study|tracker>
 const BOOK_PAGES=['calendar','study','tracker','changes']
 const HOME_PAGES=['materials','settings']
-headings.materials=['本棚','本を選んで、学習を始めましょう。']
 headings.settings=['設定','記録の保存・Excelとの連携など、アプリ全体の設定です。']
 
 let shelfIndex=null,shelfIndexSrc=null
@@ -63,23 +62,7 @@ headings.calendar=['今日の問題を、確認する。',b?`${b.title}の学習
 shelfNav();shelfBaseRender()
 const h=canonicalHash();if(location.hash!==h)history.replaceState(null,'',h)}
 
-// 本棚：表紙・タイトルを押すと本のページへ。期日と今日の予定を表示。設定への入口
-const shelfBaseMaterials=materials
-materials=function(){let html=shelfBaseMaterials()
-html=html.replace('<button class="secondary" data-add-book>教材を追加</button>','<span class="toolbar-actions"><button class="secondary" data-add-book>本を追加</button><button class="secondary" data-page="settings">⚙ 設定</button></span>')
-html=html.replace(/(\d+)冊の教材/,'$1冊の本')
-for(const m of state.materials){const f=bookFacts(m.id)
-if(!f.questions)html=html.replace(`<button class="secondary compact" data-pick-chapters="${esc(m.id)}">章を選ぶ</button>`,'').replace(/0問を登録 · 見開き対応/,'')
-const facts=f.questions?`<p class="book-facts">${f.last?`${dateFacts(m.id)}<span>今日の予定 <strong>${f.today}問</strong>${f.today?`（残り${f.todayLeft}問）`:''}</span>`:'<span>学習計画はまだありません</span>'}</p>`:'<p class="book-facts muted">問題が未登録です（表紙とタイトルだけ登録されています）</p>'
-const info=data.bookInfo?.[m.id]
-if(info&&!info.loaded&&info.questionCount){const s=info.stats;html=html.replace(`data-start-book="${esc(m.id)}"`,`data-start-book="${esc(m.id)}" data-stats-here`).replace(/<button class="primary start-book" (data-start-book="[^"]+") data-stats-here/,(x,attr)=>`<p>着手 <strong>${s.started}問／${s.total}問</strong>（${s.percent.toFixed(1)}%）</p>${progressBar(s)}${progressLegend(s)}<button class="primary start-book" ${attr}`)}
-if(info)html=html.replace(new RegExp(`(data-bm-open="${m.id}">🔖 しおり一覧を見る（)\\d+問`),`$1${info.bookmarks}問`)
-html=html.replace(`<h2>${esc(m.title)}</h2>`,`<h2><a href="#book/${encodeURIComponent(m.id)}/calendar" data-open-book="${esc(m.id)}">${esc(m.title)}</a></h2>${facts}`)}
-let i=0;html=html.replace(/<div class="book-cover">/g,()=>{const m=state.materials[i++];return m?`<div class="book-cover" data-open-book="${esc(m.id)}" role="button" tabindex="0" aria-label="${esc(m.title)}を開く">`:'<div class="book-cover">'})
-html=html.replace(/問題を始める →/g,'この本を開く →')
-html=startButtons(html)
-return html}
-
+// 本棚ページの画面は ui/shelf-page-ui.js（2026/12/25）
 const shelfBaseBind=bind
 bind=function(){shelfBaseBind()
 document.querySelectorAll('[data-open-book]').forEach(el=>{const open=e=>{e.preventDefault();openBookPage(el.dataset.openBook,'calendar')};el.onclick=open;el.onkeydown=e=>{if(e.key==='Enter'||e.key===' ')open(e)}})
