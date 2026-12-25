@@ -142,7 +142,8 @@ const StudiardExcel = (() => {
   }
 
   // replan.py apply()：学習計画の「着手予定日」を動かし、元の日付を H 列に残す
-  async function patchPlan(buffer, sheetName, edits, header) {
+  // added：空いている行に足す予定 [{ row, texts: { A, B, C, D, F }, day（シリアル値） }]
+  async function patchPlan(buffer, sheetName, edits, header, added = []) {
     const zip = await JSZip.loadAsync(buffer);
     const map = await sheetMap(zip);
     const path = map[sheetName];
@@ -171,6 +172,12 @@ const StudiardExcel = (() => {
       map2.set(e.e, number(e.newE));
       if (e.newG !== undefined) map2.set(e.g, number(e.newG));
       if (e.newH !== undefined) map2.set(e.h, number(e.newH, eStyles.get(e.e)));
+    }
+    for (const x of added) {
+      for (const [col, value] of Object.entries(x.texts)) {
+        map2.set(col + x.row, (c) => { c.attrs = c.attrs.filter(([k]) => k !== 't'); c.attrs.push(['t', 'inlineStr']); c.inner = inlineXml(c.p, value); });
+      }
+      for (const col of ['E', 'G']) map2.set(col + x.row, number(x.day));
     }
     const res = patchSheet(xml, map2, true);
     if (res.missing.length) throw new Error('学習計画の行が見つかりません: ' + res.missing[0]);

@@ -118,6 +118,8 @@ const StudiardServer = (() => {
       scheduleExcel(800);
     }
     addRegisteredBooks();
+    // 書き込めなくても、アプリは開けるようにする（次に開いたときにやり直す）
+    try { await addSpiReviews(); } catch (e) { console.warn('復習の予定を足せませんでした', e); }
     setTimeout(prefetchPlanned, 1500);
   }
 
@@ -197,7 +199,9 @@ const StudiardServer = (() => {
   // 日の並びは全部の予定から作り（メモが消えないように）、問題数は除外後の予定で数える
   function buildPlan() {
     const old = Object.fromEntries(state.plan.map((p) => [p.day, p]));
-    const days = [...new Set(schedule.map((x) => x.day))].sort();
+    // 予定が全部ほかの日へ移っても、メモや学習時間を書いた日は残す
+    const noted = state.bookPlanV2 ? state.plan.filter((p) => p.note || p.actualMinutes || (p.status && p.status !== '未着手')).map((p) => p.day) : [];
+    const days = [...new Set([...schedule.map((x) => x.day), ...noted])].sort();
     const active = activeSchedule();
     state.plan = days.map((day, i) => {
       const records = active.filter((x) => x.day === day);
@@ -273,7 +277,7 @@ const StudiardServer = (() => {
       state: s, sync: computeSync(), legacyCount: legacy.length, externalAttempts: legacy,
       workbook: 'Googleドライブ / Studiard / 学習実績.xlsx', questionCount: scope.length,
       excludedChapters: [...excludedChapters(), ...bookIds.flatMap(excludedOf)],
-      bookInfo: Object.fromEntries(bookIds.map((id) => [id, extraInfo(id)])), bookPlans: Object.fromEntries(opened.map((id) => [id, extraPlanDays(id)])),
+      bookInfo: Object.fromEntries(bookIds.map((id) => [id, extraInfo(id)])), bookDates: Object.fromEntries([BOOK, ...bookIds].map((id) => [id, dateInfo(id)])), bookPlans: Object.fromEntries(opened.map((id) => [id, extraPlanDays(id)])),
       paperCount: original.filter(isPaper).length,
       categories: [...new Set(original.map((q) => q.category))].sort(),
       questions: [...original, ...opened.flatMap((id) => extras[id].list)].map((q) => Object.fromEntries(['id', 'bookId', 'category', 'kind', 'page', 'source', 'eligibility', 'groupId', 'number', 'commonId'].map((k) => [k, q[k] ?? null]))),
@@ -382,6 +386,24 @@ const StudiardServer = (() => {
     notify();
   }
 
+  // 本ごとの予定は、あとから組み直したほう（fitAt が新しいほう）を使う。同じなら b。日ごとのメモは両方を残す
+  function mergeBooks(a = {}, b = {}) {
+    const out = { ...a, ...b };
+    for (const id of Object.keys(b)) if (a[id]) out[id] = { ...((a[id].fitAt || '') > (b[id].fitAt || '') ? a[id] : b[id]), days: { ...(a[id].days || {}), ...(b[id].days || {}) } };
+    return out;
+  }
+  // 期限は新しく決めたほう、開始日は早いほうを使う
+  function mergeDates(out, a, b) {
+    if (a.deadlines || b.deadlines) {
+      out.deadlines = { ...(a.deadlines || {}) };
+      for (const [id, d] of Object.entries(b.deadlines || {})) if (!out.deadlines[id] || d.at >= out.deadlines[id].at) out.deadlines[id] = d;
+    }
+    if (a.starts || b.starts) {
+      out.starts = { ...(a.starts || {}) };
+      for (const [id, d] of Object.entries(b.starts || {})) if (!out.starts[id] || d < out.starts[id]) out.starts[id] = d;
+    }
+  }
+
   // 別の端末で同時に更新されていたときは、両方の記録を合わせる（記録は消さない）
   function mergeStates(base, mine) {
     const out = clone(mine);
@@ -399,7 +421,8 @@ const StudiardServer = (() => {
       chapters: { ...(base.practiceTiming?.chapters || {}), ...(mine.practiceTiming?.chapters || {}) },
       questions: { ...(base.practiceTiming?.questions || {}), ...(mine.practiceTiming?.questions || {}) },
     };
-    if (base.books || mine.books) out.books = { ...(base.books || {}), ...(mine.books || {}) };
+    if (base.books || mine.books) out.books = mergeBooks(base.books, mine.books);
+    mergeDates(out, base, mine);
     if (base.reports || mine.reports) out.reports = union(base.reports, mine.reports);
     const inMine = new Set((mine.materials || []).map((m) => m.id));
     out.materials = [...(mine.materials || []), ...(base.materials || []).filter((m) => !inMine.has(m.id))];
@@ -421,7 +444,8 @@ const StudiardServer = (() => {
       }
     }
     for (const [k, v] of Object.entries(local.bookmarks || {})) if (!(k in (out.bookmarks ||= {}))) out.bookmarks[k] = v;
-    for (const [k, v] of Object.entries(local.books || {})) if (!(k in (out.books ||= {}))) out.books[k] = v;
+    if (local.books) out.books = mergeBooks(local.books, out.books);
+    mergeDates(out, drive, local);
     out.revision = Math.max(drive.revision || 0, local.revision || 0) + 1;
     return out;
   }
@@ -611,94 +635,170 @@ const StudiardServer = (() => {
     return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
   }
 
-  async function replanCompute(sched, attempts, today) {
+  // 期限に合わせて組み直す：残っている問題 ÷ 今日から期限までの日数。
+  // 順番は変えない。同じ文章の設問は同じ日に、同じ問題の復習はできるだけ別の日に入れる。
+  // rows: [{ id, questionId, day, kind }]（残っているものだけ・順番どおり）→ Map(id → 日)
+  function unitsOf(rows) {
+    const units = [];
+    for (const p of rows) {
+      const g = Q(p.questionId)?.groupId, last = units.at(-1);
+      if (g && last && last.g === g && last.kind === p.kind && last.day === p.day && !last.rows.some((x) => x.questionId === p.questionId)) last.rows.push(p);
+      else units.push({ g, kind: p.kind, day: p.day, rows: [p] });
+    }
+    return units;
+  }
+  // 足す問題 b を、今の予定 a の順番を変えずに、まんべんなく混ぜる
+  function weave(a, b) {
+    const at = (list) => list.map((u, i) => [(i + 0.5) / list.length, u]);
+    return [...at(unitsOf(a)), ...at(unitsOf(b))].sort((x, y) => x[0] - y[0]).flatMap((x) => x[1].rows);
+  }
+  function fitDays(rows, from, deadline) {
+    const out = new Map(), days = Math.max(1, daysBetween(from, deadline) + 1);
+    let queue = unitsOf(rows), placed = 0;
+    for (let k = 0; k < days && queue.length; k++) {
+      const target = Math.round((rows.length * (k + 1)) / days), used = new Set(), later = [];
+      let full = false;
+      queue.forEach((u) => {
+        full ||= k < days - 1 && placed + u.rows.length / 2 > target;
+        if (full || (k < days - 1 && u.rows.some((p) => used.has(p.questionId)))) later.push(u);
+        else { for (const p of u.rows) out.set(p.id, addDays(from, k)); placed += u.rows.length; }
+        for (const p of u.rows) used.add(p.questionId);
+      });
+      queue = later;
+    }
+    return out;
+  }
+  const doneChecker = (attempts) => {
     const planDone = new Set(attempts.map((a) => a.planId).filter(Boolean));
     const solvedOn = new Set(attempts.filter((a) => a.at).map((a) => a.questionId + '|' + attemptDay(a.at)));
-    const items = new Map(sched.map((p) => [p.id, p]));
-    const cur = new Map(sched.map((p) => [p.id, p.day]));
-    const done = (pid, day) => planDone.has(pid) || solvedOn.has(items.get(pid).questionId + '|' + day);
-    const fixed = new Set([...cur].filter(([pid, d]) => d < today && done(pid, d)).map(([pid]) => pid));
-    const steps = [];
-    const pendingDays = [...cur].filter(([pid, d]) => d < today && !fixed.has(pid)).map(([, d]) => d);
-    if (!pendingDays.length) return { moves: [], steps: [], signature: '' };
-    let d = pendingDays.reduce((a, b) => (a < b ? a : b));
-    while (d < today) {
-      const onDay = [...cur].filter(([, x]) => x === d).map(([pid]) => pid);
-      const rest = onDay.filter((pid) => !fixed.has(pid) && !done(pid, d));
-      if (rest.length) {
-        if (rest.length * 2 >= onDay.length) {
-          for (const [pid, x] of [...cur]) if (x >= d && !fixed.has(pid) && !(x === d && !rest.includes(pid))) cur.set(pid, addDays(x, 1));
-          steps.push({ day: d, total: onDay.length, rest: rest.length, action: '延期' });
-        } else {
-          for (const pid of rest) cur.set(pid, addDays(d, 1));
-          steps.push({ day: d, total: onDay.length, rest: rest.length, action: '翌日に追加' });
-        }
-      }
-      for (const pid of onDay) if (!rest.includes(pid)) fixed.add(pid);
-      d = addDays(d, 1);
-    }
-    const moves = [];
-    for (const p of sched) {
-      const after = cur.get(p.id);
-      if (after !== p.day) moves.push({ id: p.id, questionId: p.questionId, kind: p.kind ?? null, category: p.category ?? null, before: p.day, after });
-    }
-    return { moves, steps, signature: moves.length ? await sha1(pyDumps(moves)) : '' };
+    return (p) => planDone.has(p.id) || solvedOn.has(p.questionId + '|' + p.day);
+  };
+  function checkDeadline(day, today) {
+    if (typeof day !== 'string' || !/^\d{4}-\d\d-\d\d$/.test(day) || Number.isNaN(Date.parse(day)) || addDays(day, 0) !== day) throw new Bad('期限の日付を選んでください。');
+    if (day < today) throw new Bad('期限は、今日か、今日より後の日付を選んでください。');
+    if (daysBetween(today, day) > 730) throw new Bad('期限は、2年以内の日付を選んでください。');
+    return day;
+  }
+  // 組み直しの結果を、確認画面に出す形にまとめる
+  async function fitResult(before, after, info) {
+    const old = new Map(before.map((p) => [p.id, p]));
+    const moves = after.filter((p) => old.has(p.id) && old.get(p.id).day !== p.day).map((p) => ({ id: p.id, questionId: p.questionId, kind: p.kind, before: old.get(p.id).day, after: p.day }));
+    const daysLeft = daysBetween(info.from, info.deadline) + 1;
+    const signature = await sha1(pyDumps([info.today, info.deadline, info.remaining, after.map((p) => [p.id, p.day])]));
+    return { ...info, moves, daysLeft, perDay: Math.ceil(info.remaining / daysLeft), signature, ...replanSummarize(before, after) };
   }
 
-  function replanSummarize(sched, result) {
+  function replanSummarize(rowsBefore, rowsAfter) {
     const count = (rows) => {
       const out = {};
-      for (const [day, kind] of rows) { const c = (out[day] ||= { fresh: 0, review: 0 }); c[kind === '初回' ? 'fresh' : 'review'] += 1; }
+      for (const p of rows) { const c = (out[p.day] ||= { fresh: 0, review: 0 }); c[p.kind === '初回' ? 'fresh' : 'review'] += 1; }
       return out;
     };
-    const moved = Object.fromEntries(result.moves.map((m) => [m.id, m.after]));
-    const before = count(sched.map((p) => [p.day, p.kind]));
-    const after = count(sched.map((p) => [moved[p.id] ?? p.day, p.kind]));
-    const days = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort();
-    const zero = { fresh: 0, review: 0 };
+    const before = count(rowsBefore), after = count(rowsAfter), zero = { fresh: 0, review: 0 };
     const same = (x, y) => JSON.stringify(x) === JSON.stringify(y);
-    const changed = days.filter((d) => !same(before[d], after[d])).map((d) => ({ day: d, before: before[d] || zero, after: after[d] || zero }));
-    const maxKey = (o) => { const k = Object.keys(o); return k.length ? k.reduce((a, b) => (a > b ? a : b)) : null; };
-    return { days: changed, lastBefore: maxKey(before), lastAfter: maxKey(after) };
+    const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].sort().filter((d) => !same(before[d], after[d])).map((d) => ({ day: d, before: before[d] || zero, after: after[d] || zero }));
+    const last = (o) => Object.keys(o).sort().at(-1) || null;
+    return { days: changed, lastBefore: last(before), lastAfter: last(after) };
   }
 
-  // book_learning.py replan()：最新の学習計画.xlsx を読み直してから計算し、確認済みの内容と同じなら書き込む
-  async function replan(applySignature, today = todayJst()) {
+  // SPI で、選んだ章なのに学習計画.xlsx に無かった問題は、「1回解き、間違えた問題だけ復習」の形で足す。
+  // 予定の番号は、初回が 問題ID-P1、復習が 問題ID-R1, R2…（もとからある予定は 問題ID-01 など）
+  const isAdded = (p) => p.id === `${p.questionId}-P1`;
+  // 残っている予定と、まだ予定に無い問題（missing）、復習が要る問題（wrong）
+  function spiLeft() {
+    const attempts = spiAttempts(), done = doneChecker(attempts), last = latest(attempts), first = {};
+    for (const a of attempts) { const d = attemptDay(a.at); if (!first[a.questionId] || d < first[a.questionId]) first[a.questionId] = d; }
+    const active = activeSchedule(), has = new Set(schedule.map((p) => p.questionId));
+    // 足した問題を予定とは別に解いたときは、終わったものとして数える
+    const rest = active.filter((p) => !done(p) && !(isAdded(p) && first[p.questionId])), waiting = new Set(rest.map((p) => p.questionId));
+    const missing = original.filter((q) => (q.bookId || BOOK) === BOOK && String(q.id).startsWith('SPI3-') && inScope(q) && !has.has(q.id) && !first[q.id]);
+    const wrong = active.filter((p) => isAdded(p) && last[p.questionId] && !solved(last[p.questionId]) && !waiting.has(p.questionId)).map((p) => p.questionId);
+    const solvedElsewhere = active.filter((p) => isAdded(p) && !done(p) && first[p.questionId]);
+    return { active, rest, missing, wrong, solvedElsewhere, first, last };
+  }
+  const spiRow = (id, q, kind, day) => ({ id, questionId: q, category: questions[q].category, kind, day, target: '理解した', deadline: day, origDay: '' });
+  function spiReview(qid, day) {
+    const ids = new Set([...schedule.map((p) => p.id), ...spiAttempts().map((a) => a.planId)]);
+    let n = 1;
+    while (ids.has(`${qid}-R${n}`)) n++;
+    return spiRow(`${qid}-R${n}`, qid, '復習', day);
+  }
+
+  // SPI：最新の学習計画.xlsx を読み直してから計算し、確認済みの内容と同じなら書き込む
+  async function replan({ deadline, signature: applySignature } = {}, today = todayJst()) {
     if (source.kind === 'drive') planBuf = await readFile('学習計画.xlsx', 'buffer');
     const book = readBook(planBuf);
     refreshPlan(book);
-    // 除外中のペーパー問題の予定は、計画変更でも動かさない（解かない予定を遅れとして数えない）
-    const active = activeSchedule();
-    const result = await replanCompute(active, [...legacy, ...visibleAttempts()], today);
-    const summary = replanSummarize(active, result);
-    if (applySignature === undefined) return { ...result, ...summary };
-    if (applySignature !== result.signature || !result.moves.length) throw new Bad('予定が変わりました。もう一度「計画変更」を押して内容を確認してください。');
+    // 外した章の予定は、組み直しでも動かさない
+    const end = checkDeadline(deadline ?? deadlineOf(BOOK), today), { active, rest, missing, wrong, solvedElsewhere, first } = spiLeft();
+    const ordered = rest.map((p, i) => [p, i]).sort((x, y) => (x[0].day < y[0].day ? -1 : x[0].day > y[0].day ? 1 : x[1] - y[1])).map((x) => x[0]);
+    const added = [...missing.map((q) => spiRow(`${q.id}-P1`, q.id, '初回', '')), ...wrong.map((q) => spiReview(q, ''))];
+    const all = weave(ordered, added), to = fitDays(all, today, end);
+    for (const p of solvedElsewhere) to.set(p.id, first[p.questionId]);
+    for (const p of added) p.day = p.deadline = to.get(p.id);
+    const result = await fitResult(active, [...active.map((p) => ({ ...p, day: to.get(p.id) ?? p.day })), ...added], { today, from: today, deadline: end, remaining: all.length });
+    if (applySignature === undefined) return result;
+    if (applySignature !== result.signature) throw new Bad('予定が変わりました。もう一度、期限と問題数を確認してください。');
+    if (result.moves.length || added.length) await writePlan(book, result.moves, added, async () => {
+      const folder = await SakuraDrive.folder('バックアップ', source.setup.folders.root);
+      await SakuraDrive.copy(source.setup.files['学習計画.xlsx'], `学習計画_計画変更前_${stamp(true)}.xlsx`, folder.id);
+    });
+    return result;
+  }
+
+  // 学習計画.xlsx を書き換える。moves：日付を動かす予定、added：空いている行に足す予定、backup：書き換える前の控え
+  async function writePlan(book, moved, added, backup) {
     const ws = book.Sheets[PLAN_SHEET];
-    const moves = new Map(result.moves.map((m) => [m.id, m]));
+    const moves = new Map(moved.map((m) => [m.id, m]));
     const header = val(ws.H5) !== '元の着手予定日' ? { ref: 'H5', styleFrom: 'G5', text: '元の着手予定日' } : null;
     const range = XLSX.utils.decode_range(ws['!ref']);
     const edits = [];
+    let free = 6; // 最後に使っている行の次の行
     for (let r = 5; r <= range.e.r; r++) {
-      const m = moves.get(val(cellAt(ws, r, 0)));
+      const id = val(cellAt(ws, r, 0));
+      if (id) free = r + 2;
+      const m = moves.get(id);
       if (!m) continue;
       const n = r + 1, e = cellAt(ws, r, 4), g = cellAt(ws, r, 6), h = cellAt(ws, r, 7);
       const old = isDate(e) ? serialToIso(e.v).slice(0, 10) : null;
-      if (!old || old !== m.before) throw new Bad('学習計画が変わったため反映できません。もう一度「計画変更」を押してください。');
+      if (!old || old !== m.before) throw new Bad('学習計画が変わったため反映できません。もう一度やり直してください。');
       const delta = daysBetween(old, m.after);
       const hEmpty = !h || h.v === undefined || h.v === null || h.v === '';
       edits.push({ e: `E${n}`, g: `G${n}`, h: `H${n}`, newE: daysBetween('1899-12-30', m.after), newG: isDate(g) ? g.v + delta : undefined, newH: hEmpty ? e.v : undefined });
     }
-    if (edits.length !== moves.size) throw new Bad('学習計画の一部が見つかりません。もう一度「計画変更」を押してください。');
-    const next = await StudiardExcel.patchPlan(planBuf, PLAN_SHEET, edits, header);
+    if (edits.length !== moves.size) throw new Bad('学習計画の一部が見つかりません。もう一度やり直してください。');
+    if (free + added.length - 1 > range.e.r + 1) throw new Bad('学習計画.xlsx の空いている行が足りません。');
+    const rows = added.map((p, i) => ({ row: free + i, texts: { A: p.id, B: p.questionId, C: p.category, D: p.kind, F: p.target }, day: daysBetween('1899-12-30', p.day) }));
+    const next = await StudiardExcel.patchPlan(planBuf, PLAN_SHEET, edits, header, rows);
+    // 書いた結果を読み直して、足した分だけ増えているかを確かめてから保存する
+    const check = readBook(next), used = (wb) => { const w = wb.Sheets[PLAN_SHEET], ids = []; for (let r = 5; r <= XLSX.utils.decode_range(w['!ref']).e.r; r++) { const id = val(cellAt(w, r, 0)); if (id) ids.push(id); } return ids; };
+    if (JSON.stringify(used(check)) !== JSON.stringify([...used(book), ...added.map((p) => p.id)])) throw new Bad('学習計画.xlsx を正しく書き換えられなかったため、保存しませんでした。');
     if (source.kind === 'drive') {
-      const folder = await SakuraDrive.folder('バックアップ', source.setup.folders.root);
-      await SakuraDrive.copy(source.setup.files['学習計画.xlsx'], `学習計画_計画変更前_${stamp(true)}.xlsx`, folder.id);
+      await backup();
       const up = await SakuraDrive.upload({ fileId: source.setup.files['学習計画.xlsx'], data: new Blob([next]), mimeType: StudiardExcel.XLSX_MIME });
-      if (up.md5Checksum) rememberFile('学習計画.xlsx', up.md5Checksum, next);
+      if (up.md5Checksum) await rememberFile('学習計画.xlsx', up.md5Checksum, next);
     } else lastExcel = next;
     planBuf = next;
-    refreshPlan(readBook(next));
-    return { ...result, ...summary };
+    refreshPlan(check);
+  }
+
+  // アプリを開いたとき：前の日までに間違えた「足した問題」を、期限までの日のうち予定が少ない日に復習として足す
+  async function addSpiReviews(today = todayJst()) {
+    const due = () => { const { wrong, last } = spiLeft(); return wrong.filter((q) => attemptDay(last[q].at) < today); };
+    const end = deadlineOf(BOOK);
+    if (!end || today > end || !due().length) return 0;
+    if (source.kind === 'drive') planBuf = await readFile('学習計画.xlsx', 'buffer');
+    const book = readBook(planBuf);
+    refreshPlan(book);
+    const load = Object.fromEntries(dayRange(today, end).map((d) => [d, 0])), added = [];
+    for (const p of activeSchedule()) if (p.day in load) load[p.day]++;
+    for (const q of due()) {
+      const day = Object.keys(load).reduce((a, b) => (load[b] < load[a] ? b : a));
+      added.push(spiReview(q, day));
+      load[day]++;
+    }
+    if (added.length) await writePlan(book, [], added, () => backupOnce('学習計画.xlsx', today.replaceAll('-', '')));
+    return added.length;
   }
 
   // ---------- 追加した本（SPI 以外） ----------
@@ -741,6 +841,7 @@ const StudiardServer = (() => {
     const plan = registry()[id].plan;
     if (!plan || !extras[id]) return false;
     const s = bookState(id), today = todayJst(), attempts = extraAttempts(id);
+    if (s.fitAt) return keepFitted(id, today); // 期限に合わせて組み直した本
     let changed = false;
     const have = new Set(s.schedule.filter((r) => r.k === '初回').map((r) => r.q));
     const rank = (q) => (q.kind === '模擬テスト' ? 1 : 0);
@@ -769,7 +870,7 @@ const StudiardServer = (() => {
   // 復習期間が始まるまでは、今の時点で間違えている問題を「仮の復習予定」として見せる（保存はしない）
   function previewReview(id) {
     const plan = registry()[id].plan, s = bookState(id);
-    if (!plan || s.reviewFrozen || !extras[id] || todayJst() > plan.newEnd) return [];
+    if (!plan || s.fitAt || s.reviewFrozen || !extras[id] || todayJst() > plan.newEnd) return [];
     return spread(wrongQuestions(id), dayRange(addDays(plan.newEnd, 1), plan.reviewEnd)).map(([q, d]) => ({ id: `${q}-R1`, q, d, k: '復習' }));
   }
   const fullRow = (r) => ({ id: r.id, questionId: r.q, category: Q(r.q)?.category || '', kind: r.k, day: r.d, target: '', deadline: r.d, origDay: r.o && r.o !== r.d ? r.o : '' });
@@ -887,17 +988,112 @@ const StudiardServer = (() => {
     notify();
   }
 
-  // 計画変更（SPI と同じルール）。予定は state.books に保存する
-  async function replanExtra(id, applySignature, today = todayJst()) {
+  // ---------- 開始日と期限 ----------
+  // 期限は state.deadlines[本のID]（{ day, at }）、「この本を始める」を押した日は state.starts[本のID] に保存する。
+  const spiAttempts = () => [...legacy, ...visibleAttempts()];
+  const attemptsOf = (id) => (id === BOOK ? spiAttempts().filter((a) => String(a.questionId).startsWith('SPI3-')) : extraAttempts(id));
+  function startOf(id) {
+    const days = attemptsOf(id).filter((a) => a.at).map((a) => attemptDay(a.at));
+    if (state.starts?.[id]) days.push(state.starts[id]);
+    return days.sort()[0] || '';
+  }
+  function deadlineOf(id) {
+    const set = state.deadlines?.[id]?.day;
+    if (set) return set;
+    const days = (id === BOOK ? activeSchedule().map((p) => p.day) : bookState(id).schedule.map((r) => r.d)).sort();
+    return maxDay(days.at(-1) || '', (id !== BOOK && registry()[id]?.plan?.reviewEnd) || '');
+  }
+  // 残っている問題。SPI は予定に残っているもの（復習・定着確認も1問と数える）、追加した本は「まだ解いていない＋間違えたまま」
+  function dateInfo(id) {
+    const today = todayJst(), start = startOf(id), deadline = deadlineOf(id), attempts = attemptsOf(id);
+    let remaining, overdue;
+    if (id === BOOK) {
+      const { rest, missing, wrong } = spiLeft();
+      remaining = rest.length + missing.length + wrong.length; overdue = rest.filter((p) => p.day < today).length;
+    } else {
+      const { stats } = extraInfo(id);
+      remaining = stats.total - stats.started + stats.red;
+      const inScope = extraInScope(id);
+      overdue = bookState(id).schedule.filter((r) => r.d < today && (!extras[id] || inScope(r)) && !rowDone(r, attempts)).length;
+    }
+    const last = attempts.filter((a) => a.at).map((a) => attemptDay(a.at)).sort().at(-1) || '', base = last > start ? last : start;
+    return {
+      start, deadline, remaining, overdue, fitted: !!(id !== BOOK && bookState(id).fitAt), daysLeft: deadline ? daysBetween(today, deadline) + 1 : 0,
+      expired: !!deadline && deadline < today && remaining > 0,
+      idleDays: base ? daysBetween(base, today) : 0,
+      stale: !!start && overdue > 0 && daysBetween(base, today) >= 3,
+    };
+  }
+
+  // 追加した本の残り：まだ解いていない問題（本の順番）→ 間違えたままの問題
+  function fitExtraRows(id, from, deadline) {
+    const s = bookState(id), attempts = extraAttempts(id), last = latest(attempts), inScope = extraInScope(id), byId = extras[id].byId;
+    const first = {};
+    for (const a of attempts) { const d = attemptDay(a.at); if (!first[a.questionId] || d < first[a.questionId]) first[a.questionId] = d; }
+    const keep = [], rest = [], seen = new Set();
+    for (const r of s.schedule) {
+      if (r.k === '初回') seen.add(r.q);
+      const early = r.d > from && attempts.find((a) => a.planId === r.id);
+      if (early) keep.push({ ...r, d: attemptDay(early.at) }); // 予定の日より前に終えた問題は、解いた日の分にする
+      else if (!(r.q in byId) || !inScope(r) || rowDone(r, attempts)) keep.push({ ...r });
+      else if (r.k !== '初回') continue; // まだ解いていない復習は、下で作り直す
+      else if (first[r.q]) keep.push({ ...r, d: first[r.q] }); // 予定とは別に解いた問題は、解いた日の分にする
+      else rest.push({ ...r });
+    }
+    const rank = (r) => (byId[r.q].kind === '模擬テスト' ? 1 : 0);
+    for (const q of extras[id].list) if (!seen.has(q.id)) (first[q.id] || !inScope({ q: q.id }) ? keep : rest).push({ id: `${q.id}-P1`, q: q.id, d: first[q.id] || from, k: '初回' });
+    const at = new Map(extras[id].list.map((q, i) => [q.id, i]));
+    rest.sort((x, y) => rank(x) - rank(y) || at.get(x.q) - at.get(y.q));
+    for (const q of wrongQuestions(id)) if (inScope({ q })) rest.push(reviewRow(keep, q, from));
+    const to = fitDays(rest.map((r) => ({ id: r.id, questionId: r.q, kind: r.k, day: '' })), from, deadline);
+    for (const r of rest) { const d = to.get(r.id); if (r.d !== d && r.k === '初回') r.o ||= r.d; r.d = d; }
+    return { schedule: [...keep, ...rest], remaining: rest.length };
+  }
+  // 復習の予定。前の復習と番号が重ならないようにする
+  function reviewRow(rows, q, day) {
+    const ids = new Set([...rows.map((r) => r.id), ...state.attempts.map((a) => a.planId)]);
+    let n = 1;
+    while (ids.has(`${q}-R${n}`)) n++;
+    return { id: `${q}-R${n}`, q, d: day, k: '復習' };
+  }
+  // 組み直した本を開いたとき：前の日までに間違えた問題を、期限までの日のうち予定が少ない日に復習として足す
+  function keepFitted(id, today) {
+    const s = bookState(id), deadline = deadlineOf(id), attempts = extraAttempts(id), last = latest(attempts);
+    let changed = false;
+    if (extras[id].list.some((q) => !s.schedule.some((r) => r.q === q.id && r.k === '初回'))) {
+      s.schedule = fitExtraRows(id, today, maxDay(deadline, today)).schedule;
+      s.fitAt = now();
+      changed = true;
+    }
+    if (today > deadline) return changed;
+    const waiting = new Set(s.schedule.filter((r) => !rowDone(r, attempts)).map((r) => r.q)), load = Object.fromEntries(dayRange(today, deadline).map((d) => [d, 0]));
+    for (const r of s.schedule) if (r.d in load) load[r.d]++;
+    for (const q of wrongQuestions(id)) {
+      if (waiting.has(q) || attemptDay(last[q].at) >= today || !extraInScope(id)({ q })) continue;
+      const day = Object.keys(load).reduce((a, b) => (load[b] < load[a] ? b : a));
+      s.schedule.push(reviewRow(s.schedule, q, day));
+      load[day]++;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // 追加した本の組み直し。予定は state.books に保存する
+  async function replanExtra(id, { deadline, signature: applySignature, start } = {}, today = todayJst()) {
     await openExtra(id);
-    const rows = extraRows(id, false);
-    const result = await replanCompute(rows, extraAttempts(id), today), summary = replanSummarize(rows, result);
-    if (applySignature === undefined) return { ...result, ...summary };
-    if (applySignature !== result.signature || !result.moves.length) throw new Bad('予定が変わりました。もう一度「計画変更」を押して内容を確認してください。');
-    const moves = new Map(result.moves.map((m) => [m.id, m]));
-    for (const r of bookState(id).schedule) { const m = moves.get(r.id); if (m) { r.o ||= r.d; r.d = m.after; } }
+    const end = checkDeadline(deadline ?? deadlineOf(id), today), days = bookState(id).schedule.map((r) => r.d).sort();
+    // まだ始めていない本の期限だけを変えるときは、予定の始まりの日はそのままにする
+    const from = !start && !startOf(id) && days[0] > today && days[0] <= end ? days[0] : today;
+    const { schedule: rows, remaining } = fitExtraRows(id, from, end), shown = (list) => list.filter((r) => r.q in extras[id].byId && extraInScope(id)(r)).map(fullRow);
+    const result = await fitResult(shown(bookState(id).schedule), shown(rows), { today, from, deadline: end, remaining });
+    if (applySignature === undefined) return result;
+    if (applySignature !== result.signature) throw new Bad('予定が変わりました。もう一度、期限と問題数を確認してください。');
+    const s = bookState(id);
+    if (start || !startOf(id)) for (const r of rows) delete r.o; // 始める前の仮の予定は「元の予定」として残さない
+    s.schedule = rows;
+    s.fitAt = now();
     scheduleBookExcel(id);
-    return { ...result, ...summary };
+    return result;
   }
   const extraParam = (b) => { const id = b?.bookId; if (!id || id === BOOK) return null; if (!registry()[id]) throw new Bad('この本はまだ登録されていません。'); return id; };
 
@@ -1110,11 +1306,17 @@ const StudiardServer = (() => {
       })];
     }
 
-    if (path === 'replan-preview') { const extra = extraParam(b); return [200, await withLock(() => (extra ? replanExtra(extra) : replan()))]; }
+    // 期限に合わせて組み直す（deadline が無いときは今の期限のまま）。start を付けると、その本を今日から始める
+    if (path === 'replan-preview') {
+      const extra = extraParam(b), opt = { deadline: b.deadline, start: !!b.start };
+      return [200, await withLock(() => (extra ? replanExtra(extra, opt) : replan(opt)))];
+    }
     if (path === 'replan-apply') {
       return [200, await withLock(async () => {
-        const extra = extraParam(b), sig = clean(b.signature ?? '', 100);
-        const result = await (extra ? replanExtra(extra, sig) : replan(sig));
+        const extra = extraParam(b), id = extra || BOOK, opt = { deadline: b.deadline, start: !!b.start, signature: clean(b.signature ?? '', 100) };
+        const result = await (extra ? replanExtra(extra, opt) : replan(opt));
+        (state.deadlines ||= {})[id] = { day: result.deadline, at: now() };
+        if (b.start && !startOf(id)) (state.starts ||= {})[id] = todayJst();
         state.revision += 1;
         markDirty();
         return { ...publicState(), replan: result };
@@ -1250,5 +1452,5 @@ const StudiardServer = (() => {
     };
   }
 
-  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, recoverInto, saveNow, openExtra, ensureExtraPlan, extraRows, replanExtra, exportBook, bookState, get pending() { return pendingChanges; }, replan: (sig, today) => withLock(() => replan(sig, today)), exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
+  return { load, install, publicState, imageStatus, downloadAll, saveNow, onStatus: (fn) => listeners.add(fn), get unsaved() { return pendingChanges; }, _test: { matches, fraction, norm, syncExcel, mergeStates, recoverInto, saveNow, openExtra, ensureExtraPlan, extraRows, replanExtra, exportBook, bookState, get pending() { return pendingChanges; }, replan: (opt, today) => withLock(() => replan(opt, today)), fitDays, weave, dateInfo, keepFitted, addSpiReviews, exportBookmarks, get lastExcel() { return lastExcel; }, get sync() { return computeSync(); }, setBookmarks: (b) => { state.bookmarks = b; } }, get loaded() { return !!state; } };
 })();

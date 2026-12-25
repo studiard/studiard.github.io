@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Studiard</title><link rel="icon" href="../favicon.png"><link rel="apple-touch-icon" href="../apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="Studiard"><link rel="stylesheet" href="ui/style.css?v=20261223b">
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Studiard</title><link rel="icon" href="../favicon.png"><link rel="apple-touch-icon" href="../apple-touch-icon.png"><meta name="apple-mobile-web-app-title" content="Studiard"><link rel="stylesheet" href="ui/style.css?v=20261225a">
 <style>
   #gate { position:fixed; inset:0; z-index:1000; display:grid; place-items:center; padding:16px; background:var(--bg, #f6f7f5); }
   #gate[hidden] { display:none; }
@@ -28,16 +28,16 @@
 </div></div>
 <div id="relogin" hidden><span>ログインの有効期限が切れました。画像や記録を読み込むには、ログインし直してください。</span><button class="primary" id="relogin-btn">ログインし直す</button></div>
 
-<script src="../config.js?v=20261223b"></script>
-<script src="../drive.js?v=20261223b"></script>
-<script src="kv.js?v=20261223b"></script>
-<script src="curriculum.js?v=20261223b"></script>
+<script src="../config.js?v=20261225a"></script>
+<script src="../drive.js?v=20261225a"></script>
+<script src="kv.js?v=20261225a"></script>
+<script src="curriculum.js?v=20261225a"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
-<script src="excel.js?v=20261223b"></script>
-<script src="server.js?v=20261223b"></script>
+<script src="excel.js?v=20261225a"></script>
+<script src="server.js?v=20261225a"></script>
 <script>StudiardServer.install();</script>
-<script src="ui/live.js?v=20261223b"></script><script src="ui/book-ui.js?v=20261223b"></script><script src="ui/progress.js?v=20261223b"></script><script src="ui/progress-ui.js?v=20261223b"></script><script src="ui/practice-clock.js?v=20261223b"></script><script src="ui/timed-ui.js?v=20261223b"></script><script src="ui/replan-ui.js?v=20261223b"></script><script src="ui/study-flow-ui.js?v=20261223b"></script><script src="ui/bookmark-ui.js?v=20261223b"></script><script src="ui/chapters-ui.js?v=20261223b"></script><script src="ui/shelf-ui.js?v=20261223b"></script><script src="ui/extra-books-ui.js?v=20261223b"></script>
+<script src="ui/live.js?v=20261225a"></script><script src="ui/book-ui.js?v=20261225a"></script><script src="ui/progress.js?v=20261225a"></script><script src="ui/progress-ui.js?v=20261225a"></script><script src="ui/practice-clock.js?v=20261225a"></script><script src="ui/timed-ui.js?v=20261225a"></script><script src="ui/replan-ui.js?v=20261225a"></script><script src="ui/study-flow-ui.js?v=20261225a"></script><script src="ui/bookmark-ui.js?v=20261225a"></script><script src="ui/chapters-ui.js?v=20261225a"></script><script src="ui/shelf-ui.js?v=20261225a"></script><script src="ui/extra-books-ui.js?v=20261225a"></script><script src="ui/dates-ui.js?v=20261225a"></script>
 <script>
 (() => {
   const cfg = window.SAKURA_CONFIG || {};

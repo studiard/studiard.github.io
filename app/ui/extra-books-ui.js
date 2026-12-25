@@ -9,10 +9,10 @@ const extraBaseBmDue=bmDue
 bmDue=function(day=selected){return extraBaseBmDue(day).filter(id=>bmQ(id).bookId===activeBook)}
 
 const extraBaseCalendar=calendar
-calendar=function(){let html=extraBaseCalendar();if(!isExtra())return html
+calendar=function(){let html=extraBaseCalendar();if(!isExtra()||data.bookDates[activeBook].fitted)return html
 const p=data.bookInfo[activeBook].plan
 html=html.replace('<p>初回11月25日まで。復習・定着確認は11月30日まで。</p>',p?`<p>新しい問題は${shortDate(p.newEnd)}まで。そのあと${shortDate(p.reviewEnd)}までは、間違えた問題の復習です。</p>`:'')
-return html.replace('反映すると学習計画.xlsxを書き換えます（変更前のファイルは「バックアップ」フォルダに保存）。元の日付はExcelの「元の着手予定日」列に残ります。','反映すると、この本の予定だけが変わります（SPIの予定は変わりません）。')}
+return html}
 
 // この問題を報告
 let reportOpen=''
