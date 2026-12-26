@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Studiard SPIの問題データを更新</title>
+<style>
+  :root { --bg:#f6f7f5; --card:#fff; --text:#1f2a24; --muted:#5d6b63; --accent:#285b45; --ok:#2e7d4f; --ng:#b3261e; --line:#dfe5e1; --bar:#e4ebe7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#151a17; --card:#1e2521; --text:#e7ece9; --muted:#9aa8a0; --accent:#6fbf98; --ok:#7fd3a3; --ng:#ff8a80; --line:#2f3934; --bar:#2a332e; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif; line-height:1.6; }
+  main { max-width:720px; margin:0 auto; padding:24px 16px 64px; }
+  h1 { font-size:1.4rem; margin:0 0 4px; } h2 { font-size:1.05rem; margin:0 0 8px; } p { margin:0 0 8px; }
+  .note { color:var(--muted); font-size:.92rem; } .ok { color:var(--ok); } .ng { color:var(--ng); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  .card.off { opacity:.5; pointer-events:none; }
+  button, .pick { font:inherit; border:0; border-radius:8px; padding:10px 16px; background:var(--accent); color:var(--card); cursor:pointer; display:inline-block; margin:4px 0; }
+  button:disabled { opacity:.45; cursor:default; }
+  input[type=file] { position:absolute; width:1px; height:1px; opacity:0; }
+  input[type=file]:focus-visible + .pick { outline:3px solid var(--ok); }
+  .bar { height:12px; background:var(--bar); border-radius:6px; overflow:hidden; margin:10px 0 6px; } .bar > div { height:100%; width:0; background:var(--accent); }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<main>
+  <h1>SPIの問題データを更新する</h1>
+  <p class="note">SPIの正解と選択肢（と、模擬テスト問4〜6の説明の画像）だけを、直したものに入れ替えます。学習記録・計画・しおり・Excel・ほかの本には触りません。入れ替える前のデータは、ドライブに控えを残します。</p>
+  <section class="card"><h2>1. Googleでログイン</h2><button id="login">Googleでログイン</button><p id="loginState" class="note" role="status"></p></section>
+  <section class="card off" id="step2"><h2>2. 問題データを選ぶ</h2>
+    <p class="note">sakura_test →「data」→「books」→「spi3」の中の「questions.json」を選んでください。</p>
+    <input type="file" id="file" accept=".json,application/json"><label class="pick" for="file">ファイルを選ぶ</label>
+    <div id="found" role="status"></div></section>
+  <section class="card off" id="step3"><h2>3. 入れ替える</h2><button id="start">入れ替える</button><p id="progress" class="note" role="status">まだ始めていません。</p></section>
+  <p><a href="app/">← アプリに戻る</a></p>
+</main>
+<script src="config.js"></script>
+<script src="drive.js"></script>
+<script>
+const $ = (id) => document.getElementById(id), cfg = window.SAKURA_CONFIG || {};
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const say = (id, text, cls = '') => { $(id).innerHTML = `<span class="${cls}">${esc(text)}</span>`; };
+const NAME = 'questions.json', CHANGEABLE = ['choices', 'answer', 'manual', 'multiple'];
+// 説明の画像が真っ白だった3問だけ、問1〜3と同じ画像に替えてよい
+const IMAGE_FIX = { ids: ['SPI3-MOCK-G04-04', 'SPI3-MOCK-G04-05', 'SPI3-MOCK-G04-06'], to: '["/book-assets/SPI3-MOCK-G01-COMMON.jpg"]' };
+let picked = null; // { text, fileId, rootId, before }
+
+SakuraDrive.init(cfg.googleClientId).catch((e) => { $('login').disabled = true; say('loginState', e.message, 'ng'); });
+$('login').onclick = async () => {
+  try { await SakuraDrive.signIn(true); say('loginState', '✓ ログインしました。', 'ok'); $('login').disabled = true; $('step2').classList.remove('off'); }
+  catch (e) { say('loginState', e.message, 'ng'); }
+};
+
+// 正解と選択肢（と上の3問の画像）のほかは、1つも変わっていないことを確かめる
+function compare(before, after) {
+  const imageOk = (q) => IMAGE_FIX.ids.includes(q.id) && JSON.stringify(q.commonImages) === IMAGE_FIX.to;
+  const rest = (q, skipImage) => JSON.stringify(Object.entries(q).filter(([k]) => !CHANGEABLE.includes(k) && !(skipImage && k === 'commonImages')).sort(([a], [b]) => (a < b ? -1 : 1)));
+  if (!Array.isArray(after) || after.length !== before.length || after.some((q, i) => q.id !== before[i].id || q.bookId !== 'book-spi3')) throw new Error('SPIの問題データではないか、問題の数や並びが違います。');
+  if (after.some((q, i) => rest(q, imageOk(q)) !== rest(before[i], imageOk(q)))) throw new Error('正解と選択肢のほかにも違いがあるので、入れ替えを止めました。');
+  for (const q of after) {
+    const keys = JSON.parse(q.choices || '[]').map((c) => c.key);
+    const reach = !keys.length || (q.multiple ? [...String(q.answer)].every((c) => keys.includes(c)) : keys.includes(q.answer));
+    if (q.manual || !q.answer || !reach) throw new Error(`正解が選べない問題があります（${q.id}）。`);
+  }
+  return after.filter((q, i) => CHANGEABLE.some((k) => q[k] !== before[i][k]) || JSON.stringify(q.commonImages) !== JSON.stringify(before[i].commonImages)).length;
+}
+$('file').onchange = async (e) => {
+  picked = null; $('step3').classList.add('off');
+  try {
+    const f = e.target.files[0]; if (!f) return;
+    say('found', 'ドライブのデータと比べています…');
+    const root = await SakuraDrive.find(cfg.driveFolderName, null, 'application/vnd.google-apps.folder');
+    const setupFile = root && await SakuraDrive.find('setup.json', root.id);
+    const fileId = setupFile && JSON.parse(await SakuraDrive.readText(setupFile.id)).files?.[NAME];
+    if (!fileId) throw new Error('ドライブにSPIの問題データが見つかりません。');
+    const text = await f.text(), before = await SakuraDrive.readText(fileId);
+    const n = compare(JSON.parse(before), JSON.parse(text));
+    if (!n) { say('found', '✓ ドライブのデータは、もう新しくなっています。', 'ok'); return; }
+    picked = { text, fileId, rootId: root.id, before };
+    say('found', `✓ ${n}問が新しくなります。ほかの内容は同じです。`, 'ok');
+    $('step3').classList.remove('off');
+  } catch (err) { say('found', err instanceof SyntaxError ? 'このファイルは読み込めませんでした。' : err.message, 'ng'); }
+};
+
+$('start').onclick = async () => {
+  if (!picked) return;
+  $('start').disabled = true; $('file').disabled = true;
+  const { text, fileId, rootId, before } = picked;
+  let sent = false;
+  try {
+    say('progress', '今のデータの控えを残しています…');
+    const d = new Date(), stamp = [d.getFullYear(), d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes()].map((x) => String(x).padStart(2, '0')).join('-');
+    const kept = await SakuraDrive.copy(fileId, `questions_変更前_${stamp}.json`, rootId);
+    if (await SakuraDrive.readText(kept.id) !== before) throw new Error('控えを確かめられなかったので、入れ替えていません。');
+    say('progress', '新しいデータを送っています…');
+    sent = true;
+    await SakuraDrive.upload({ fileId, data: text, mimeType: 'application/json' });
+    if (await SakuraDrive.readText(fileId) !== text) throw new Error('送ったデータが一致しませんでした。もう一度「入れ替える」を押してください。');
+    picked = null; $('step3').classList.add('off');
+    say('progress', '✓ 入れ替えました。アプリを開き直すと、新しい正解と選択肢になります。', 'ok');
+  } catch (e) { say('progress', e.message + (sent ? '' : '（ドライブのデータは変わっていません）'), 'ng'); }
+  finally { $('start').disabled = false; $('file').disabled = false; }
+};
+</script>
+</body>
+</html>
